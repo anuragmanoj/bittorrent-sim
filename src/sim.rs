@@ -4,6 +4,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt;
 
+use crate::piece::Bitfield;
 use crate::prng::Xorshift64Star;
 use crate::sha256::{self, Hasher};
 
@@ -372,4 +373,278 @@ pub fn reserve_transfer(
         finish_ms,
         deliver_ms,
     })
+}
+
+/// Discrete-event payload variants processed by [`Swarm`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimEvent {
+    /// Schedules the initial piece transfers from the bootstrap seeder.
+    Bootstrap,
+    /// Delivers a serialized piece payload across a reserved peer link.
+    PieceTransfer {
+        from: PeerId,
+        to: PeerId,
+        piece_index: u32,
+        data: Vec<u8>,
+    },
+    /// Notifies a peer that its upload link finished transmitting and can schedule more work.
+    UploadReady { peer: PeerId },
+}
+
+/// Summary telemetry emitted at the end of a swarm simulation run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmSummary {
+    pub seed: u64,
+    pub peers: usize,
+    pub pieces: usize,
+    pub piece_len: usize,
+    pub completed_peers: usize,
+    pub all_complete: bool,
+    pub completion_ms: u64,
+    pub events_processed: u64,
+    pub pieces_verified: u64,
+    pub pieces_rejected: u64,
+    pub completion_order: Vec<PeerId>,
+    pub completion_ticks_ms: Vec<u64>,
+    pub torrent_root_hash: [u8; 32],
+    pub swarm_state_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+struct BootstrapPeer {
+    bitfield: Bitfield,
+    link: LinkState,
+    completed_at_ms: Option<u64>,
+    upload_busy: bool,
+}
+
+/// Deterministic discrete-event swarm coordinator.
+#[derive(Debug, Clone)]
+pub struct Swarm {
+    config: SwarmConfig,
+    clock: SimClock,
+    queue: EventQueue<SimEvent>,
+    meta: TorrentMeta,
+    peers: Vec<BootstrapPeer>,
+    in_flight: Vec<Vec<bool>>,
+    completion_order: Vec<PeerId>,
+    events_processed: u64,
+    pieces_verified: u64,
+    pieces_rejected: u64,
+}
+
+impl Swarm {
+    /// Creates a bootstrapped swarm with peer `0` as initial seeder and `1..N` as leechers.
+    pub fn new(config: SwarmConfig) -> Result<Self, SimError> {
+        config.validate()?;
+        let meta = TorrentMeta::generate(config.piece_count, config.piece_len, config.seed)?;
+        let mut peers = Vec::with_capacity(config.peer_count);
+
+        peers.push(BootstrapPeer {
+            bitfield: Bitfield::full(config.piece_count),
+            link: LinkState::default(),
+            completed_at_ms: Some(0),
+            upload_busy: false,
+        });
+        for _ in 1..config.peer_count {
+            peers.push(BootstrapPeer {
+                bitfield: Bitfield::new(config.piece_count),
+                link: LinkState::default(),
+                completed_at_ms: None,
+                upload_busy: false,
+            });
+        }
+
+        let in_flight = vec![vec![false; config.piece_count]; config.peer_count];
+        let mut queue = EventQueue::new();
+        queue.push(0, SimEvent::Bootstrap)?;
+
+        Ok(Self {
+            config,
+            clock: SimClock::new(),
+            queue,
+            meta,
+            peers,
+            in_flight,
+            completion_order: vec![0],
+            events_processed: 0,
+            pieces_verified: 0,
+            pieces_rejected: 0,
+        })
+    }
+
+    /// Returns a reference to the generated torrent metadata.
+    #[must_use]
+    pub fn meta(&self) -> &TorrentMeta {
+        &self.meta
+    }
+
+    /// Runs the discrete-event loop until completion or queue exhaustion.
+    pub fn run(&mut self) -> Result<SwarmSummary, SimError> {
+        while let Some(ev) = self.queue.pop() {
+            if ev.time_ms > self.config.max_sim_time_ms {
+                return Err(SimError::MaxTimeExceeded {
+                    limit_ms: self.config.max_sim_time_ms,
+                });
+            }
+            self.clock.advance_to(ev.time_ms)?;
+            self.events_processed += 1;
+
+            match ev.payload {
+                SimEvent::Bootstrap => {
+                    self.schedule_next_upload(0)?;
+                }
+                SimEvent::UploadReady { peer } => {
+                    self.peers[peer as usize].upload_busy = false;
+                    self.schedule_next_upload(peer)?;
+                }
+                SimEvent::PieceTransfer {
+                    from: _,
+                    to,
+                    piece_index,
+                    data,
+                } => {
+                    let idx = piece_index as usize;
+                    self.in_flight[to as usize][idx] = false;
+                    if !self.peers[to as usize].bitfield.get(idx) {
+                        if self.meta.verify_piece(idx, &data) {
+                            self.peers[to as usize].bitfield.set(idx);
+                            self.pieces_verified += 1;
+                            if self.peers[to as usize].bitfield.is_complete()
+                                && self.peers[to as usize].completed_at_ms.is_none()
+                            {
+                                self.peers[to as usize].completed_at_ms = Some(self.clock.now_ms());
+                                self.completion_order.push(to);
+                            }
+                            if !self.peers[to as usize].upload_busy {
+                                self.schedule_next_upload(to)?;
+                            }
+                        } else {
+                            self.pieces_rejected += 1;
+                        }
+                    }
+                    // Allow any idle peers with useful pieces to pick up remaining work.
+                    for p in 0..self.peers.len() {
+                        if !self.peers[p].upload_busy && self.peers[p].bitfield.count() > 0 {
+                            self.schedule_next_upload(p as PeerId)?;
+                        }
+                    }
+                }
+            }
+
+            if self.completion_order.len() == self.config.peer_count {
+                break;
+            }
+        }
+
+        Ok(self.summary())
+    }
+
+    fn schedule_next_upload(&mut self, sender_id: PeerId) -> Result<(), SimError> {
+        let s = sender_id as usize;
+        if self.peers[s].upload_busy {
+            return Ok(());
+        }
+        let now_ms = self.clock.now_ms();
+        if self.peers[s].link.up_free_at_ms > now_ms {
+            return Ok(());
+        }
+
+        let mut target: Option<(usize, usize)> = None;
+        for offset in 1..self.peers.len() {
+            let r = (s + offset) % self.peers.len();
+            if self.peers[r].completed_at_ms.is_some() {
+                continue;
+            }
+            for piece_idx in self.peers[r].bitfield.missing_from(&self.peers[s].bitfield) {
+                if !self.in_flight[r][piece_idx] {
+                    target = Some((r, piece_idx));
+                    break;
+                }
+            }
+            if target.is_some() {
+                break;
+            }
+        }
+
+        let Some((r, piece_idx)) = target else {
+            return Ok(());
+        };
+        let Some(data) = self.meta.piece_bytes(piece_idx).map(ToOwned::to_owned) else {
+            return Ok(());
+        };
+
+        let mut sender_link = self.peers[s].link;
+        let mut receiver_link = self.peers[r].link;
+        let sched = reserve_transfer(
+            now_ms,
+            data.len(),
+            &mut sender_link,
+            &mut receiver_link,
+            &self.config,
+        )?;
+        self.peers[s].link = sender_link;
+        self.peers[r].link = receiver_link;
+        self.peers[s].upload_busy = true;
+        self.in_flight[r][piece_idx] = true;
+
+        self.queue.push(
+            sched.deliver_ms,
+            SimEvent::PieceTransfer {
+                from: sender_id,
+                to: r as PeerId,
+                piece_index: piece_idx as u32,
+                data,
+            },
+        )?;
+        self.queue
+            .push(sched.finish_ms, SimEvent::UploadReady { peer: sender_id })?;
+        Ok(())
+    }
+
+    fn summary(&self) -> SwarmSummary {
+        let completed_peers = self
+            .peers
+            .iter()
+            .filter(|p| p.completed_at_ms.is_some())
+            .count();
+        let all_complete = completed_peers == self.config.peer_count;
+        let completion_ticks_ms: Vec<u64> = self
+            .completion_order
+            .iter()
+            .map(|&pid| self.peers[pid as usize].completed_at_ms.unwrap_or(0))
+            .collect();
+        let completion_ms = completion_ticks_ms.iter().copied().max().unwrap_or(0);
+
+        let mut hasher = Hasher::new();
+        hasher.update(&self.meta.root_hash);
+        for &pid in &self.completion_order {
+            hasher.update(&pid.to_le_bytes());
+        }
+        for &tick in &completion_ticks_ms {
+            hasher.update(&tick.to_le_bytes());
+        }
+        for peer in &self.peers {
+            for &word in peer.bitfield.words() {
+                hasher.update(&word.to_le_bytes());
+            }
+        }
+
+        SwarmSummary {
+            seed: self.config.seed,
+            peers: self.config.peer_count,
+            pieces: self.config.piece_count,
+            piece_len: self.config.piece_len,
+            completed_peers,
+            all_complete,
+            completion_ms,
+            events_processed: self.events_processed,
+            pieces_verified: self.pieces_verified,
+            pieces_rejected: self.pieces_rejected,
+            completion_order: self.completion_order.clone(),
+            completion_ticks_ms,
+            torrent_root_hash: self.meta.root_hash,
+            swarm_state_hash: hasher.finalize(),
+        }
+    }
 }
