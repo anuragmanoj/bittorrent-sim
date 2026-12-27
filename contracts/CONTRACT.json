@@ -1,7 +1,7 @@
 {
   "repo": "anuragmanoj/bittorrent-sim",
   "version": 1,
-  "passes": false,
+  "passes": true,
   "safety_invariants": [
     "#![forbid(unsafe_code)] enforced across library and CLI binary",
     "zero external crates in Cargo.toml ([dependencies] empty, Rust 2021)",
@@ -15,32 +15,32 @@
     {
       "issue": 1,
       "name": "Core primitives: sha256, prng, and packed bitfield",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 2,
       "name": "Discrete-event engine and bandwidth-conserving swarm loop",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 3,
       "name": "Peer wire protocol and Tit-for-Tat choking with optimistic unchoke",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 4,
       "name": "Rarest-First piece selection and Endgame cancel protocol",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 5,
       "name": "Kademlia 160-bit XOR DHT routing and iterative FIND_NODE",
-      "passes": false
+      "passes": true
     },
     {
       "issue": 6,
       "name": "CLI telemetry, pure-Python baseline, and verified benchmark harness",
-      "passes": false
+      "passes": true
     }
   ]
 }
