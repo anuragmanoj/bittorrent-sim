@@ -121,7 +121,8 @@ fn choke_clears_in_flight_and_purges_queued_uploads() {
     let mut receiver = Peer::new_leecher(1, 3, 4, &[0, 1]);
     let _ = receiver.handle_bitfield(0, sender.bitfield.clone());
     receiver.handle_unchoke(0);
-    let reqs = receiver.fill_requests(2);
+    let mut rng = Xorshift64Star::new(3);
+    let reqs = receiver.fill_requests(2, &mut rng);
     assert_eq!(reqs.len(), 2);
     assert_eq!(receiver.in_flight.len(), 2);
 

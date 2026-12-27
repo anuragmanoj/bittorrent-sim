@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::piece::Bitfield;
+use crate::piece::{Bitfield, PieceTracker};
 use crate::prng::Xorshift64Star;
 use crate::sha256::Hasher;
 use crate::sim::{LinkState, PeerId, TorrentMeta};
@@ -49,7 +49,7 @@ pub struct Peer {
     pub node_id: [u8; 20],
     pub bitfield: Bitfield,
     pieces: Vec<Option<Vec<u8>>>,
-    pub neighbor_bits: BTreeMap<PeerId, Bitfield>,
+    tracker: PieceTracker,
     pub choked_by: BTreeSet<PeerId>,
     pub am_interested_in: BTreeSet<PeerId>,
     pub interested_peers: BTreeSet<PeerId>,
@@ -63,6 +63,8 @@ pub struct Peer {
     upload_queued_set: BTreeSet<(PeerId, u32)>,
     pub link: LinkState,
     pub upload_busy: bool,
+    endgame: bool,
+    pub endgame_activations: u64,
     pub completed_at_ms: Option<u64>,
     pub rx_bytes_total: u64,
     pub tx_bytes_total: u64,
@@ -95,20 +97,14 @@ impl Peer {
     }
 
     fn new_base(id: PeerId, seed: u64, piece_count: usize, neighbors: &[PeerId]) -> Self {
-        let mut neighbor_bits = BTreeMap::new();
-        let mut choked_by = BTreeSet::new();
-        for &nb in neighbors {
-            if nb != id {
-                neighbor_bits.insert(nb, Bitfield::new(piece_count));
-                choked_by.insert(nb);
-            }
-        }
+        let tracker = PieceTracker::new(piece_count, neighbors, id);
+        let choked_by: BTreeSet<PeerId> = tracker.neighbor_ids().collect();
         Self {
             id,
             node_id: derive_node_id(seed, id),
             bitfield: Bitfield::new(piece_count),
             pieces: vec![None; piece_count],
-            neighbor_bits,
+            tracker,
             choked_by,
             am_interested_in: BTreeSet::new(),
             interested_peers: BTreeSet::new(),
@@ -122,6 +118,8 @@ impl Peer {
             upload_queued_set: BTreeSet::new(),
             link: LinkState::default(),
             upload_busy: false,
+            endgame: false,
+            endgame_activations: 0,
             completed_at_ms: None,
             rx_bytes_total: 0,
             tx_bytes_total: 0,
@@ -151,6 +149,24 @@ impl Peer {
     #[must_use]
     pub fn is_seeder(&self) -> bool {
         self.bitfield.is_complete()
+    }
+
+    /// Returns `true` when this peer is currently in Endgame mode.
+    #[must_use]
+    pub fn is_endgame(&self) -> bool {
+        self.endgame
+    }
+
+    /// Returns a read-only view of this peer's neighbor piece availability tracker.
+    #[must_use]
+    pub fn tracker(&self) -> &PieceTracker {
+        &self.tracker
+    }
+
+    /// Returns per-piece neighbor availability counts tracked by this peer.
+    #[must_use]
+    pub fn availability(&self) -> &[u32] {
+        self.tracker.availability()
     }
 
     /// Returns a read-only view of queued `(peer, piece)` upload requests.
@@ -195,29 +211,23 @@ impl Peer {
 
     /// Processes an incoming `Bitfield` message from `from`.
     pub fn handle_bitfield(&mut self, from: PeerId, bf: Bitfield) -> Vec<Outbound> {
-        if !self.neighbor_bits.contains_key(&from) || bf.len() != self.bitfield.len() {
+        if !self.tracker.on_bitfield(from, bf) {
             return Vec::new();
         }
-        self.neighbor_bits.insert(from, bf);
         self.sync_interest_for(from).into_iter().collect()
     }
 
     /// Processes an incoming `Have` message from `from`.
     pub fn handle_have(&mut self, from: PeerId, piece: u32) -> Vec<Outbound> {
-        let idx = piece as usize;
-        if idx >= self.bitfield.len() {
+        if !self.tracker.on_have(from, piece as usize) {
             return Vec::new();
         }
-        let Some(nb_bf) = self.neighbor_bits.get_mut(&from) else {
-            return Vec::new();
-        };
-        nb_bf.set(idx);
         self.sync_interest_for(from).into_iter().collect()
     }
 
     /// Processes an incoming `Interested` message, granting an immediate slot if capacity allows.
     pub fn handle_interested(&mut self, from: PeerId, unchoke_slots: usize) -> Vec<Outbound> {
-        if !self.neighbor_bits.contains_key(&from) {
+        if !self.tracker.has_neighbor(from) {
             return Vec::new();
         }
         self.interested_peers.insert(from);
@@ -264,7 +274,7 @@ impl Peer {
 
     /// Processes an incoming `Choke` message and clears in-flight requests to `from`.
     pub fn handle_choke(&mut self, from: PeerId) {
-        if !self.neighbor_bits.contains_key(&from) {
+        if !self.tracker.has_neighbor(from) {
             return;
         }
         self.choked_by.insert(from);
@@ -282,7 +292,7 @@ impl Peer {
 
     /// Processes an incoming `Unchoke` message from `from`.
     pub fn handle_unchoke(&mut self, from: PeerId) {
-        if self.neighbor_bits.contains_key(&from) {
+        if self.tracker.has_neighbor(from) {
             self.choked_by.remove(&from);
         }
     }
@@ -371,7 +381,7 @@ impl Peer {
             }
         }
 
-        for &nb in self.neighbor_bits.keys() {
+        for nb in self.tracker.neighbor_ids() {
             out.push(Outbound {
                 to: nb,
                 msg: Message::Have { piece: index },
@@ -385,8 +395,11 @@ impl Peer {
             }
         }
 
-        if self.bitfield.is_complete() && self.completed_at_ms.is_none() {
-            self.completed_at_ms = Some(now_ms);
+        if self.bitfield.is_complete() {
+            self.endgame = false;
+            if self.completed_at_ms.is_none() {
+                self.completed_at_ms = Some(now_ms);
+            }
         }
         out
     }
@@ -480,37 +493,63 @@ impl Peer {
         out
     }
 
-    /// Issues non-duplicate `Request` messages up to `max_pipeline_per_peer` per unchoked neighbor.
-    pub fn fill_requests(&mut self, max_pipeline_per_peer: usize) -> Vec<Outbound> {
+    /// Issues Rarest-First requests (or Endgame duplicate broadcasts) to unchoked neighbors.
+    pub fn fill_requests(
+        &mut self,
+        max_pipeline_per_peer: usize,
+        rng: &mut Xorshift64Star,
+    ) -> Vec<Outbound> {
         if self.is_seeder() || max_pipeline_per_peer == 0 {
+            self.endgame = false;
             return Vec::new();
         }
         let unchoked_neighbors: Vec<PeerId> = self
-            .neighbor_bits
-            .keys()
-            .copied()
+            .tracker
+            .neighbor_ids()
             .filter(|nb| !self.choked_by.contains(nb))
             .collect();
 
         let mut out = Vec::new();
-        for nb in unchoked_neighbors {
-            while self.peer_in_flight.get(&nb).map_or(0, BTreeSet::len) < max_pipeline_per_peer {
-                let next_piece = self.neighbor_bits.get(&nb).and_then(|nb_bf| {
-                    self.bitfield
-                        .missing_from(nb_bf)
-                        .into_iter()
-                        .map(|idx| idx as u32)
-                        .find(|piece| !self.in_flight.contains_key(piece))
-                });
-                let Some(piece) = next_piece else {
-                    break;
-                };
-                self.in_flight.entry(piece).or_default().insert(nb);
-                self.peer_in_flight.entry(nb).or_default().insert(piece);
-                out.push(Outbound {
-                    to: nb,
-                    msg: Message::Request { piece },
-                });
+        if !self.endgame {
+            for &nb in &unchoked_neighbors {
+                while self.peer_in_flight.get(&nb).map_or(0, BTreeSet::len) < max_pipeline_per_peer
+                {
+                    let Some(piece) = self.tracker.select_rarest_for_neighbor(
+                        &self.bitfield,
+                        nb,
+                        &self.in_flight,
+                        rng,
+                    ) else {
+                        break;
+                    };
+                    self.in_flight.entry(piece).or_default().insert(nb);
+                    self.peer_in_flight.entry(nb).or_default().insert(piece);
+                    out.push(Outbound {
+                        to: nb,
+                        msg: Message::Request { piece },
+                    });
+                }
+            }
+            if PieceTracker::should_enter_endgame(&self.bitfield, &self.in_flight) {
+                self.endgame = true;
+                self.endgame_activations = self.endgame_activations.saturating_add(1);
+            }
+        }
+
+        if self.endgame {
+            for &nb in &unchoked_neighbors {
+                for piece in self.tracker.endgame_candidates_for_neighbor(
+                    &self.bitfield,
+                    nb,
+                    &self.in_flight,
+                ) {
+                    self.in_flight.entry(piece).or_default().insert(nb);
+                    self.peer_in_flight.entry(nb).or_default().insert(piece);
+                    out.push(Outbound {
+                        to: nb,
+                        msg: Message::Request { piece },
+                    });
+                }
             }
         }
         out
@@ -534,8 +573,8 @@ impl Peer {
 
     fn sync_interest_for(&mut self, neighbor: PeerId) -> Option<Outbound> {
         let interesting = self
-            .neighbor_bits
-            .get(&neighbor)
+            .tracker
+            .neighbor_bitfield(neighbor)
             .is_some_and(|nb_bf| self.bitfield.has_interesting(nb_bf));
         if interesting {
             if self.am_interested_in.insert(neighbor) {
