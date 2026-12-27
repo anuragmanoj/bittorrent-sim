@@ -333,7 +333,7 @@ impl Peer {
     ) -> Vec<Outbound> {
         self.remove_in_flight(from, index);
         let idx = index as usize;
-        if idx >= meta.piece_count {
+        if idx >= meta.piece_count || idx >= self.pieces.len() {
             self.pieces_rejected = self.pieces_rejected.saturating_add(1);
             return Vec::new();
         }

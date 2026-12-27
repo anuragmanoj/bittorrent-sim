@@ -18,6 +18,13 @@ fn tampered_piece_is_rejected_without_bitfield_or_rx_credit() {
     assert_eq!(peer.pieces_rejected, 1);
     assert_eq!(peer.rx_bytes_window.get(&0).copied().unwrap_or(0), 0);
     assert_eq!(peer.rx_bytes_total, 0);
+
+    // Mismatched larger metadata must reject out-of-range index without panicking.
+    let larger_meta = TorrentMeta::generate(8, 256, 11).expect("larger meta");
+    let valid_oob = larger_meta.piece_bytes(6).expect("piece 6").to_vec();
+    let out_oob = peer.handle_piece(0, 6, valid_oob, &larger_meta, 600);
+    assert!(out_oob.is_empty());
+    assert_eq!(peer.pieces_rejected, 2);
 }
 
 #[test]
