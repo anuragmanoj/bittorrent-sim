@@ -5,3 +5,4 @@
 pub mod piece;
 pub mod prng;
 pub mod sha256;
+pub mod sim;
