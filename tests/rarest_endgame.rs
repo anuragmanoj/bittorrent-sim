@@ -51,7 +51,9 @@ fn rarest_first_selects_strictly_lowest_availability_and_breaks_ties_uniformly()
     }
 
     let local = Bitfield::new(4);
-    let in_flight = BTreeMap::new();
+    let mut in_flight = BTreeMap::new();
+    // An empty peer set in `in_flight` must still be treated as unrequested.
+    in_flight.insert(1u32, BTreeSet::new());
     let mut rng = Xorshift64Star::new(77);
     assert_eq!(
         tracker.select_rarest_for_neighbor(&local, 1, &in_flight, &mut rng),
@@ -160,6 +162,11 @@ fn endgame_respects_max_pipeline_per_peer_and_duplicates_when_slot_opens() {
     assert_eq!(follow[0].to, 1);
     assert_eq!(follow[0].msg, Message::Request { piece: p2_piece });
     assert_eq!(leecher.in_flight.get(&p2_piece).map(BTreeSet::len), Some(2));
+    assert_eq!(leecher.peer_in_flight.get(&1).map(BTreeSet::len), Some(1));
+    assert_eq!(leecher.peer_in_flight.get(&2).map(BTreeSet::len), Some(1));
+
+    // Zero pipeline depth emits no further requests.
+    assert!(leecher.fill_requests(0, &mut rng).is_empty());
 }
 
 #[test]

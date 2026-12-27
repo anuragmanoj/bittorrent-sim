@@ -294,8 +294,10 @@ impl PieceTracker {
         let mut tied = Vec::new();
 
         for idx in local.missing_from(nb_bf) {
-            let piece = u32::try_from(idx).ok()?;
-            if in_flight.contains_key(&piece) {
+            let Ok(piece) = u32::try_from(idx) else {
+                continue;
+            };
+            if in_flight.get(&piece).is_some_and(|peers| !peers.is_empty()) {
                 continue;
             }
             let avail = self.availability[idx];
