@@ -1,6 +1,6 @@
 //! Clean-room 160-bit XOR Kademlia DHT routing table and iterative `FIND_NODE` lookup.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::peer::derive_node_id;
 
@@ -261,5 +261,212 @@ impl RoutingTable {
         scored.sort_unstable();
         scored.truncate(count);
         scored.into_iter().map(|(_, id)| id).collect()
+    }
+}
+
+/// Result of an iterative Kademlia `FIND_NODE` lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupResult {
+    pub target: NodeId,
+    pub closest: Vec<NodeId>,
+    pub hops: usize,
+    pub queries: usize,
+    pub found_exact: bool,
+}
+
+/// Deterministic in-memory Kademlia DHT network supporting iterative `FIND_NODE` routing.
+#[derive(Debug, Clone)]
+pub struct DhtNetwork {
+    k: usize,
+    alpha: usize,
+    nodes: BTreeMap<NodeId, RoutingTable>,
+}
+
+impl DhtNetwork {
+    /// Creates an empty DHT network with bucket size `k` and concurrency `alpha`.
+    pub fn new(k: usize, alpha: usize) -> Result<Self, &'static str> {
+        if k == 0 || k > MAX_BUCKET_K {
+            return Err("DHT bucket size k must be between 1 and MAX_BUCKET_K");
+        }
+        if alpha == 0 || alpha > MAX_BUCKET_K {
+            return Err("DHT concurrency alpha must be between 1 and MAX_BUCKET_K");
+        }
+        Ok(Self {
+            k,
+            alpha,
+            nodes: BTreeMap::new(),
+        })
+    }
+
+    /// Configured replication factor `k`.
+    #[must_use]
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    /// Configured lookup concurrency `alpha`.
+    #[must_use]
+    pub fn alpha(&self) -> usize {
+        self.alpha
+    }
+
+    /// Number of active nodes currently registered in the network.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Returns `true` if no nodes are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Returns a read-only reference to `id`'s routing table, if online.
+    #[must_use]
+    pub fn routing_table(&self, id: &NodeId) -> Option<&RoutingTable> {
+        self.nodes.get(id)
+    }
+
+    /// Registers a new node ID. Returns `false` if already present (preserving its routing table).
+    pub fn add_node(&mut self, id: NodeId) -> bool {
+        if self.nodes.contains_key(&id) {
+            return false;
+        }
+        let table = RoutingTable::new(id, self.k).expect("validated k");
+        self.nodes.insert(id, table);
+        true
+    }
+
+    /// Removes `id` from active network nodes, simulating node departure/offline status.
+    pub fn remove_node(&mut self, id: &NodeId) -> bool {
+        self.nodes.remove(id).is_some()
+    }
+
+    /// Inserts `contact` into `from`'s routing table if `from` is online.
+    pub fn connect_contact(
+        &mut self,
+        from: &NodeId,
+        contact: NodeId,
+    ) -> Option<BucketInsertResult> {
+        self.nodes.get_mut(from)?.insert(contact)
+    }
+
+    /// Joins `node_id` via `bootstrap_peer`, populating buckets along the iterative join lookup.
+    pub fn bootstrap_node(&mut self, node_id: NodeId, bootstrap_peer: &NodeId) -> bool {
+        if !self.nodes.contains_key(bootstrap_peer) {
+            return false;
+        }
+        self.add_node(node_id);
+        if node_id == *bootstrap_peer {
+            return true;
+        }
+
+        self.connect_contact(&node_id, *bootstrap_peer);
+        self.connect_contact(bootstrap_peer, node_id);
+
+        let discovered = self.lookup_with_visited(bootstrap_peer, &node_id).1;
+        for contact in discovered {
+            if contact != node_id {
+                self.connect_contact(&node_id, contact);
+                self.connect_contact(&contact, node_id);
+            }
+        }
+        true
+    }
+
+    /// Performs an iterative `FIND_NODE(target)` starting at `origin` querying up to `alpha`
+    /// closest unqueried nodes per hop until the top `k` live candidates converge.
+    #[must_use]
+    pub fn find_node(&self, origin: &NodeId, target: &NodeId) -> Option<LookupResult> {
+        if !self.nodes.contains_key(origin) {
+            return None;
+        }
+        if origin == target {
+            return Some(LookupResult {
+                target: *target,
+                closest: vec![*origin],
+                hops: 0,
+                queries: 0,
+                found_exact: true,
+            });
+        }
+        Some(self.lookup_with_visited(origin, target).0)
+    }
+
+    fn lookup_with_visited(&self, origin: &NodeId, target: &NodeId) -> (LookupResult, Vec<NodeId>) {
+        let mut shortlist: BTreeSet<([u8; ID_BYTES], NodeId)> = BTreeSet::new();
+        let mut queried: BTreeSet<NodeId> = BTreeSet::new();
+        let mut dead: BTreeSet<NodeId> = BTreeSet::new();
+        let mut seen: BTreeSet<NodeId> = BTreeSet::new();
+
+        queried.insert(*origin);
+        seen.insert(*origin);
+        shortlist.insert((target.xor_distance(origin), *origin));
+
+        if let Some(table) = self.nodes.get(origin) {
+            for contact in table.closest_k(target, self.k) {
+                seen.insert(contact);
+                shortlist.insert((target.xor_distance(&contact), contact));
+            }
+        }
+
+        let mut hops = 0usize;
+        let mut queries = 0usize;
+
+        loop {
+            let batch: Vec<([u8; ID_BYTES], NodeId)> = shortlist
+                .iter()
+                .take(self.k)
+                .filter(|(_, id)| !queried.contains(id))
+                .take(self.alpha)
+                .copied()
+                .collect();
+
+            if batch.is_empty() {
+                break;
+            }
+
+            hops += 1;
+            for (dist, node) in batch {
+                queried.insert(node);
+                queries += 1;
+                if let Some(table) = self.nodes.get(&node) {
+                    for cand in table.closest_k(target, self.k) {
+                        if dead.contains(&cand) {
+                            continue;
+                        }
+                        seen.insert(cand);
+                        shortlist.insert((target.xor_distance(&cand), cand));
+                    }
+                } else {
+                    dead.insert(node);
+                    shortlist.remove(&(dist, node));
+                }
+            }
+        }
+
+        let closest: Vec<NodeId> = shortlist
+            .into_iter()
+            .filter(|(_, id)| self.nodes.contains_key(id))
+            .take(self.k)
+            .map(|(_, id)| id)
+            .collect();
+        let found_exact = closest.first() == Some(target);
+        let visited: Vec<NodeId> = seen
+            .into_iter()
+            .filter(|id| self.nodes.contains_key(id))
+            .collect();
+
+        (
+            LookupResult {
+                target: *target,
+                closest,
+                hops,
+                queries,
+                found_exact,
+            },
+            visited,
+        )
     }
 }
