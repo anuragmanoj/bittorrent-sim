@@ -1,0 +1,193 @@
+//! Packed 64-bit word bitfield tracking verified torrent pieces.
+
+/// Compact bitset storing piece ownership in 64-bit words.
+///
+/// Unused trailing bits in the final word are strictly masked to `0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bitfield {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Bitfield {
+    /// Creates an empty bitfield for `piece_count` pieces.
+    #[must_use]
+    pub fn new(piece_count: usize) -> Self {
+        Self {
+            words: vec![0u64; piece_count.div_ceil(64)],
+            len: piece_count,
+        }
+    }
+
+    /// Creates a completed bitfield with all `piece_count` bits set to `1`.
+    #[must_use]
+    pub fn full(piece_count: usize) -> Self {
+        let mut words = vec![u64::MAX; piece_count.div_ceil(64)];
+        if let Some(last) = words.last_mut() {
+            *last &= last_word_mask(piece_count);
+        }
+        Self {
+            words,
+            len: piece_count,
+        }
+    }
+
+    /// Constructs a bitfield from packed words, validating word count and masking trailing bits.
+    pub fn from_words(mut words: Vec<u64>, len: usize) -> Result<Self, &'static str> {
+        if words.len() != len.div_ceil(64) {
+            return Err("bitfield word count does not match piece length");
+        }
+        if let Some(last) = words.last_mut() {
+            *last &= last_word_mask(len);
+        }
+        Ok(Self { words, len })
+    }
+
+    /// Total number of pieces represented by this bitfield.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if `piece_count == 0`.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the underlying packed 64-bit words.
+    #[must_use]
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+
+    /// Returns `true` if piece `idx` is present, or `false` if unset or out of bounds.
+    #[must_use]
+    pub fn get(&self, idx: usize) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        let word = idx / 64;
+        let bit = idx % 64;
+        (self.words[word] & (1u64 << bit)) != 0
+    }
+
+    /// Marks piece `idx` as present. Returns `true` iff the bit transitioned from `0` to `1`.
+    pub fn set(&mut self, idx: usize) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        let word = idx / 64;
+        let mask = 1u64 << (idx % 64);
+        let was_set = (self.words[word] & mask) != 0;
+        self.words[word] |= mask;
+        !was_set
+    }
+
+    /// Clears piece `idx`. Returns `true` iff the bit transitioned from `1` to `0`.
+    pub fn clear(&mut self, idx: usize) -> bool {
+        if idx >= self.len {
+            return false;
+        }
+        let word = idx / 64;
+        let mask = 1u64 << (idx % 64);
+        let was_set = (self.words[word] & mask) != 0;
+        self.words[word] &= !mask;
+        was_set
+    }
+
+    /// Returns the number of set bits (verified pieces).
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// Returns `true` if every piece in `0..self.len` is present.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.count() == self.len
+    }
+
+    /// Returns `true` if `donor` holds at least one piece that `self` is missing.
+    #[must_use]
+    pub fn has_interesting(&self, donor: &Bitfield) -> bool {
+        let common = self.len.min(donor.len);
+        if common == 0 {
+            return false;
+        }
+        let word_count = common.div_ceil(64);
+        let final_mask = last_word_mask(common);
+        for w in 0..word_count {
+            let mut diff = donor.words[w] & !self.words[w];
+            if w + 1 == word_count {
+                diff &= final_mask;
+            }
+            if diff != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns ascending piece indices present in `donor` that are missing in `self`.
+    #[must_use]
+    pub fn missing_from(&self, donor: &Bitfield) -> Vec<usize> {
+        let common = self.len.min(donor.len);
+        if common == 0 {
+            return Vec::new();
+        }
+        let word_count = common.div_ceil(64);
+        let final_mask = last_word_mask(common);
+        let mut out = Vec::new();
+        for w in 0..word_count {
+            let mut diff = donor.words[w] & !self.words[w];
+            if w + 1 == word_count {
+                diff &= final_mask;
+            }
+            while diff != 0 {
+                let tz = diff.trailing_zeros() as usize;
+                out.push(w * 64 + tz);
+                diff &= diff - 1;
+            }
+        }
+        out
+    }
+}
+
+fn last_word_mask(len: usize) -> u64 {
+    let rem = len % 64;
+    if rem == 0 {
+        u64::MAX
+    } else {
+        (1u64 << rem) - 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_masks_trailing_bits() {
+        let bf = Bitfield::full(65);
+        assert_eq!(bf.words().len(), 2);
+        assert_eq!(bf.count(), 65);
+        assert!(bf.is_complete());
+        assert!(bf.get(64));
+        assert!(!bf.get(65));
+        assert_eq!(bf.words()[1], 1);
+    }
+
+    #[test]
+    fn missing_from_returns_ascending_needed_indices() {
+        let mut local = Bitfield::new(130);
+        let mut donor = Bitfield::new(130);
+        for idx in [0, 3, 63, 64, 129] {
+            donor.set(idx);
+        }
+        local.set(3);
+        local.set(64);
+        assert!(local.has_interesting(&donor));
+        assert_eq!(local.missing_from(&donor), vec![0, 63, 129]);
+    }
+}
