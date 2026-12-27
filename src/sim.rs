@@ -595,11 +595,11 @@ impl Swarm {
         match msg {
             Message::Bitfield(bf) => {
                 out.extend(self.peers[idx].handle_bitfield(from, bf));
-                out.extend(self.peers[idx].fill_requests(max_pipe));
+                out.extend(self.peers[idx].fill_requests(max_pipe, &mut self.rng));
             }
             Message::Have { piece } => {
                 out.extend(self.peers[idx].handle_have(from, piece));
-                out.extend(self.peers[idx].fill_requests(max_pipe));
+                out.extend(self.peers[idx].fill_requests(max_pipe, &mut self.rng));
             }
             Message::Interested => {
                 out.extend(self.peers[idx].handle_interested(from, slots));
@@ -609,11 +609,11 @@ impl Swarm {
             }
             Message::Choke => {
                 self.peers[idx].handle_choke(from);
-                out.extend(self.peers[idx].fill_requests(max_pipe));
+                out.extend(self.peers[idx].fill_requests(max_pipe, &mut self.rng));
             }
             Message::Unchoke => {
                 self.peers[idx].handle_unchoke(from);
-                out.extend(self.peers[idx].fill_requests(max_pipe));
+                out.extend(self.peers[idx].fill_requests(max_pipe, &mut self.rng));
             }
             Message::Request { piece } => {
                 if self.peers[idx].handle_request(from, piece) {
@@ -629,7 +629,7 @@ impl Swarm {
                 if !was_complete && self.peers[idx].completed_at_ms.is_some() {
                     self.completion_order.push(to);
                 }
-                out.extend(self.peers[idx].fill_requests(max_pipe));
+                out.extend(self.peers[idx].fill_requests(max_pipe, &mut self.rng));
             }
         }
 
