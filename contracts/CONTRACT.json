@@ -1,0 +1,46 @@
+{
+  "repo": "anuragmanoj/bittorrent-sim",
+  "version": 1,
+  "passes": false,
+  "safety_invariants": [
+    "#![forbid(unsafe_code)] enforced across library and CLI binary",
+    "zero external crates in Cargo.toml ([dependencies] empty, Rust 2021)",
+    "deterministic replay: identical seed + config yields identical event trace, completion order, and hashes",
+    "piece integrity: peer sets bitfield[i] iff pure-Rust FIPS 180-4 sha256(bytes) == meta.piece_hashes[i]",
+    "bandwidth conservation: disjoint link reservations respect up_kbps/down_kbps; no duplicate in-flight piece requests outside Endgame",
+    "byte-identical completion order, completion ticks, and swarm SHA-256 hash between Rust CLI and pure-Python baseline"
+  ],
+  "verify_cmd": "cargo test --quiet && cargo build --release --quiet && python3 benchmarks/bench.py --peers 20 --pieces 64 --seed 42 --verify-match",
+  "milestones": [
+    {
+      "issue": 1,
+      "name": "Core primitives: sha256, prng, and packed bitfield",
+      "passes": false
+    },
+    {
+      "issue": 2,
+      "name": "Discrete-event engine and bandwidth-conserving swarm loop",
+      "passes": false
+    },
+    {
+      "issue": 3,
+      "name": "Peer wire protocol and Tit-for-Tat choking with optimistic unchoke",
+      "passes": false
+    },
+    {
+      "issue": 4,
+      "name": "Rarest-First piece selection and Endgame cancel protocol",
+      "passes": false
+    },
+    {
+      "issue": 5,
+      "name": "Kademlia 160-bit XOR DHT routing and iterative FIND_NODE",
+      "passes": false
+    },
+    {
+      "issue": 6,
+      "name": "CLI telemetry, pure-Python baseline, and verified benchmark harness",
+      "passes": false
+    }
+  ]
+}
