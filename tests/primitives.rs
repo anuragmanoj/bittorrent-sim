@@ -52,6 +52,31 @@ fn prng_fill_bytes_and_shuffle_are_deterministic() {
 }
 
 #[test]
+fn prng_rejection_sampling_for_large_power_of_two_bound() {
+    let bound = 1u64 << 63;
+    let threshold = u64::MAX % bound;
+    let mut probe = Xorshift64Star::new(42);
+    let mut expected = None;
+    let mut saw_rejected = false;
+    for _ in 0..64 {
+        let raw = probe.next_u64();
+        if raw <= threshold {
+            saw_rejected = true;
+        } else {
+            expected = Some(raw % bound);
+            break;
+        }
+    }
+    assert!(
+        saw_rejected,
+        "expected at least one rejected sample for seed 42"
+    );
+    let mut rng = Xorshift64Star::new(42);
+    assert_eq!(rng.next_bounded(bound), expected);
+    assert_eq!(rng.state(), probe.state());
+}
+
+#[test]
 fn bitfield_handles_zero_exact_word_and_mismatched_lengths() {
     let empty = Bitfield::new(0);
     assert!(empty.is_empty());

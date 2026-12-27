@@ -41,11 +41,12 @@ impl Xorshift64Star {
         if bound == 0 {
             return None;
         }
-        // Reject values below (2^64 mod bound) so remaining range is an exact multiple of bound.
-        let threshold = 0u64.wrapping_sub(bound) % bound;
+        // xorshift64* outputs span 1..=u64::MAX (2^64 - 1 values, never 0).
+        // Rejecting value <= (u64::MAX % bound) leaves an exact multiple of `bound`.
+        let threshold = u64::MAX % bound;
         loop {
             let value = self.next_u64();
-            if value >= threshold {
+            if value > threshold {
                 return Some(value % bound);
             }
         }
