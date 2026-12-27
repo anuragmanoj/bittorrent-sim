@@ -63,7 +63,7 @@ fn routing_table_ignores_self_and_returns_xor_sorted_closest_k() {
     for idx in 1..=24u32 {
         table.insert(NodeId::from_seed_index(7, idx));
     }
-    assert!(table.len() > 0);
+    assert!(!table.is_empty());
 
     let target = NodeId::from_seed_index(99, 42);
     let closest = table.closest_k(&target, DEFAULT_K);

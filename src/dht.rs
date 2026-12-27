@@ -46,8 +46,8 @@ impl NodeId {
     #[must_use]
     pub fn xor_distance(&self, other: &Self) -> [u8; ID_BYTES] {
         let mut out = [0u8; ID_BYTES];
-        for i in 0..ID_BYTES {
-            out[i] = self.0[i] ^ other.0[i];
+        for (slot, (&a, &b)) in out.iter_mut().zip(self.0.iter().zip(other.0.iter())) {
+            *slot = a ^ b;
         }
         out
     }
