@@ -149,6 +149,40 @@ fn bootstrap_discovers_same_bucket_contact_before_lru_eviction_at_k1() {
 }
 
 #[test]
+fn find_node_falls_back_past_k_offline_origin_contacts() {
+    let id_u8 = |v: u8| {
+        let mut b = [0u8; ID_BYTES];
+        b[ID_BYTES - 1] = v;
+        NodeId::from_bytes(b)
+    };
+    let target = id_u8(0);
+    let dead1 = id_u8(1);
+    let dead4 = id_u8(4);
+    let origin = id_u8(5);
+    let live6 = id_u8(6);
+
+    let mut dht = DhtNetwork::new(2, 2).expect("k=2 dht");
+    for nid in [target, dead1, dead4, origin, live6] {
+        dht.add_node(nid);
+    }
+    // Origin knows dead1 (dist 1 to target), dead4 (dist 4), and live6 (dist 6).
+    dht.connect_contact(&origin, dead1);
+    dht.connect_contact(&origin, dead4);
+    dht.connect_contact(&origin, live6);
+    dht.connect_contact(&live6, target);
+
+    // Take dead1 and dead4 offline; origin must fall back to live6 and locate target 0.
+    dht.remove_node(&dead1);
+    dht.remove_node(&dead4);
+
+    let res = dht.find_node(&origin, &target).expect("lookup");
+    assert!(res.found_exact);
+    assert_eq!(res.closest[0], target);
+    assert!(!res.closest.contains(&dead1));
+    assert!(!res.closest.contains(&dead4));
+}
+
+#[test]
 fn swarm_integrates_dht_overlay_and_reports_lookup_telemetry() {
     let cfg = SwarmConfig {
         peer_count: 16,

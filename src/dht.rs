@@ -406,7 +406,7 @@ impl DhtNetwork {
         shortlist.insert((target.xor_distance(origin), *origin));
 
         if let Some(table) = self.nodes.get(origin) {
-            for contact in table.closest_k(target, self.k) {
+            for contact in table.closest_k(target, table.len()) {
                 seen.insert(contact);
                 shortlist.insert((target.xor_distance(&contact), contact));
             }
