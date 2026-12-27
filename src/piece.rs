@@ -1,6 +1,8 @@
 //! Packed 64-bit word bitfield, neighbor piece availability tracker, Rarest-First, and Endgame.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::prng::Xorshift64Star;
 
 /// Compact bitset storing piece ownership in 64-bit words.
 ///
@@ -273,6 +275,86 @@ impl PieceTracker {
             self.availability[piece_idx] = self.availability[piece_idx].saturating_add(1);
         }
         true
+    }
+
+    /// Selects the rarest missing piece available from `neighbor` that is not yet in flight,
+    /// breaking rarity ties uniformly with `rng`.
+    pub fn select_rarest_for_neighbor(
+        &self,
+        local: &Bitfield,
+        neighbor: u32,
+        in_flight: &BTreeMap<u32, BTreeSet<u32>>,
+        rng: &mut Xorshift64Star,
+    ) -> Option<u32> {
+        if local.is_complete() || local.len() != self.piece_count {
+            return None;
+        }
+        let nb_bf = self.neighbor_bits.get(&neighbor)?;
+        let mut min_avail = u32::MAX;
+        let mut tied = Vec::new();
+
+        for idx in local.missing_from(nb_bf) {
+            let piece = u32::try_from(idx).ok()?;
+            if in_flight.contains_key(&piece) {
+                continue;
+            }
+            let avail = self.availability[idx];
+            if avail < min_avail {
+                min_avail = avail;
+                tied.clear();
+                tied.push(piece);
+            } else if avail == min_avail {
+                tied.push(piece);
+            }
+        }
+
+        match tied.len() {
+            0 => None,
+            1 => Some(tied[0]),
+            n => rng.choose_index(n).map(|i| tied[i]),
+        }
+    }
+
+    /// Returns `true` when remaining unverified pieces are `<=` distinct missing in-flight pieces
+    /// (all remaining pieces are currently requested), triggering Endgame mode.
+    #[must_use]
+    pub fn should_enter_endgame(
+        local: &Bitfield,
+        in_flight: &BTreeMap<u32, BTreeSet<u32>>,
+    ) -> bool {
+        let remaining = local.len().saturating_sub(local.count());
+        if remaining == 0 {
+            return false;
+        }
+        let in_flight_missing = in_flight
+            .iter()
+            .filter(|(&piece, peers)| {
+                !peers.is_empty() && (piece as usize) < local.len() && !local.get(piece as usize)
+            })
+            .count();
+        remaining <= in_flight_missing
+    }
+
+    /// Returns ascending missing pieces held by `neighbor` not yet requested from `neighbor`.
+    #[must_use]
+    pub fn endgame_candidates_for_neighbor(
+        &self,
+        local: &Bitfield,
+        neighbor: u32,
+        in_flight: &BTreeMap<u32, BTreeSet<u32>>,
+    ) -> Vec<u32> {
+        if local.is_complete() || local.len() != self.piece_count {
+            return Vec::new();
+        }
+        let Some(nb_bf) = self.neighbor_bits.get(&neighbor) else {
+            return Vec::new();
+        };
+        local
+            .missing_from(nb_bf)
+            .into_iter()
+            .filter_map(|idx| u32::try_from(idx).ok())
+            .filter(|piece| !in_flight.get(piece).is_some_and(|s| s.contains(&neighbor)))
+            .collect()
     }
 }
 
