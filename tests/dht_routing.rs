@@ -120,6 +120,35 @@ fn iterative_find_node_converges_across_64_node_dht_and_handles_offline_contacts
 }
 
 #[test]
+fn bootstrap_discovers_same_bucket_contact_before_lru_eviction_at_k1() {
+    let mut dht = DhtNetwork::new(1, 1).expect("k=1 dht");
+    let boot = NodeId::from_bytes([0x00; ID_BYTES]);
+    let mut b1 = [0x00; ID_BYTES];
+    b1[0] = 0x80; // bucket 159 relative to boot
+    let existing = NodeId::from_bytes(b1);
+
+    let mut b2 = [0x00; ID_BYTES];
+    b2[0] = 0xC0; // also bucket 159 relative to boot, bucket 158 relative to existing
+    let joiner = NodeId::from_bytes(b2);
+
+    assert_eq!(boot.bucket_index(&existing), Some(159));
+    assert_eq!(boot.bucket_index(&joiner), Some(159));
+    assert_eq!(joiner.bucket_index(&boot), Some(159));
+    assert_eq!(joiner.bucket_index(&existing), Some(158));
+
+    dht.add_node(boot);
+    dht.add_node(existing);
+    dht.connect_contact(&boot, existing);
+    dht.connect_contact(&existing, boot);
+
+    assert!(dht.bootstrap_node(joiner, &boot));
+    // Joiner must have discovered `existing` before `joiner` evicted `existing` on `boot`.
+    let joiner_table = dht.routing_table(&joiner).expect("joiner table");
+    assert!(joiner_table.bucket(159).expect("b159").contains(&boot));
+    assert!(joiner_table.bucket(158).expect("b158").contains(&existing));
+}
+
+#[test]
 fn swarm_integrates_dht_overlay_and_reports_lookup_telemetry() {
     let cfg = SwarmConfig {
         peer_count: 16,

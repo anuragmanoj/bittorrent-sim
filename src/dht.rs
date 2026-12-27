@@ -352,20 +352,21 @@ impl DhtNetwork {
         self.nodes.get_mut(from)?.insert(contact)
     }
 
-    /// Joins `node_id` via `bootstrap_peer`, populating buckets along the iterative join lookup.
+    /// Joins `node_id` via `bootstrap_peer`, running discovery before reciprocal bucket insertion
+    /// so joining never evicts an existing discovery contact on `bootstrap_peer`.
     pub fn bootstrap_node(&mut self, node_id: NodeId, bootstrap_peer: &NodeId) -> bool {
         if !self.nodes.contains_key(bootstrap_peer) {
             return false;
         }
-        self.add_node(node_id);
         if node_id == *bootstrap_peer {
             return true;
         }
 
+        let discovered = self.lookup_with_visited(bootstrap_peer, &node_id).1;
+        self.add_node(node_id);
         self.connect_contact(&node_id, *bootstrap_peer);
         self.connect_contact(bootstrap_peer, node_id);
 
-        let discovered = self.lookup_with_visited(bootstrap_peer, &node_id).1;
         for contact in discovered {
             if contact != node_id {
                 self.connect_contact(&node_id, contact);
