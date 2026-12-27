@@ -6,7 +6,9 @@ use bittorrent_sim::sha256::{self, Hasher};
 fn sha256_block_boundaries_and_streaming_match() {
     // 55 bytes (fits in single 64-byte padded block) and 56 bytes (spills into second block).
     for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 120, 128, 1024] {
-        let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+        let data: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
         let one_shot = sha256::digest(&data);
 
         let mut h = Hasher::new();
