@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::ffi::OsString;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use bittorrent_sim::sha256;
@@ -30,14 +32,17 @@ fn usage() -> &'static str {
 
 fn parse_args<I>(args: I) -> Result<CliOptions, String>
 where
-    I: IntoIterator<Item = String>,
+    I: IntoIterator<Item = OsString>,
 {
     let mut config = SwarmConfig::default();
     let mut json = false;
     let mut help = false;
     let mut iter = args.into_iter();
 
-    while let Some(raw) = iter.next() {
+    while let Some(raw_os) = iter.next() {
+        let raw = raw_os
+            .into_string()
+            .map_err(|_| "non-UTF-8 CLI argument is not supported".to_string())?;
         let (flag, inline_val) = match raw.split_once('=') {
             Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
             _ => (raw, None),
@@ -47,8 +52,12 @@ where
             if let Some(v) = inline_val.clone() {
                 Ok(v)
             } else {
-                iter.next()
-                    .ok_or_else(|| format!("missing value for {name}"))
+                let raw_val = iter
+                    .next()
+                    .ok_or_else(|| format!("missing value for {name}"))?;
+                raw_val
+                    .into_string()
+                    .map_err(|_| format!("non-UTF-8 value for {name}"))
             }
         };
 
@@ -164,24 +173,44 @@ fn format_json(s: &SwarmSummary) -> String {
     )
 }
 
+fn write_stdout_line(text: &str) -> Result<(), io::Error> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{text}")
+}
+
+fn write_stdout_raw(text: &str) -> Result<(), io::Error> {
+    let mut out = io::stdout().lock();
+    write!(out, "{text}")
+}
+
+fn handle_stdout_result(res: Result<(), io::Error>, ok_code: ExitCode) -> ExitCode {
+    match res {
+        Ok(()) => ok_code,
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr().lock(), "error writing stdout: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    let opts = match parse_args(env::args().skip(1)) {
+    let opts = match parse_args(env::args_os().skip(1)) {
         Ok(o) => o,
         Err(err) => {
-            eprintln!("error: {err}\n\n{}", usage());
+            let _ = writeln!(io::stderr().lock(), "error: {err}\n\n{}", usage());
             return ExitCode::from(2);
         }
     };
 
     if opts.help {
-        print!("{}", usage());
-        return ExitCode::SUCCESS;
+        return handle_stdout_result(write_stdout_raw(usage()), ExitCode::SUCCESS);
     }
 
     let mut swarm = match Swarm::new(opts.config) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("error: {err}");
+            let _ = writeln!(io::stderr().lock(), "error: {err}");
             return ExitCode::from(1);
         }
     };
@@ -189,15 +218,15 @@ fn main() -> ExitCode {
     let summary = match swarm.run() {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("error: {err}");
+            let _ = writeln!(io::stderr().lock(), "error: {err}");
             return ExitCode::from(1);
         }
     };
 
-    if opts.json {
-        println!("{}", format_json(&summary));
+    let output = if opts.json {
+        format_json(&summary)
     } else {
-        println!(
+        format!(
             "seed={} peers={} pieces={} completed={}/{} completion_ms={} events={} verified={} cancels={} dht_hops={} state_hash={}",
             summary.seed,
             summary.peers,
@@ -210,12 +239,13 @@ fn main() -> ExitCode {
             summary.cancels_sent,
             summary.dht_lookup_hops,
             sha256::to_hex(&summary.swarm_state_hash),
-        );
-    }
+        )
+    };
 
-    if summary.all_complete {
+    let code = if summary.all_complete {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
-    }
+    };
+    handle_stdout_result(write_stdout_line(&output), code)
 }
