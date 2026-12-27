@@ -538,11 +538,17 @@ impl Peer {
 
         if self.endgame {
             for &nb in &unchoked_neighbors {
-                for piece in self.tracker.endgame_candidates_for_neighbor(
-                    &self.bitfield,
-                    nb,
-                    &self.in_flight,
-                ) {
+                let current = self.peer_in_flight.get(&nb).map_or(0, BTreeSet::len);
+                let budget = max_pipeline_per_peer.saturating_sub(current);
+                if budget == 0 {
+                    continue;
+                }
+                for piece in self
+                    .tracker
+                    .endgame_candidates_for_neighbor(&self.bitfield, nb, &self.in_flight)
+                    .into_iter()
+                    .take(budget)
+                {
                     self.in_flight.entry(piece).or_default().insert(nb);
                     self.peer_in_flight.entry(nb).or_default().insert(piece);
                     out.push(Outbound {

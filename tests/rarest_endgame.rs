@@ -91,14 +91,16 @@ fn endgame_broadcasts_duplicates_and_emits_cancel_on_first_verified_receipt() {
     }
     assert!(!leecher.is_endgame());
 
-    // With max_pipeline=1 per peer across 2 unchoked peers, both remaining pieces (2, 3)
-    // become in flight -> remaining (2) <= in_flight (2) -> Endgame triggers and broadcasts
-    // duplicate requests to both peers!
+    // With max_pipeline=2 across 2 unchoked peers, Peer 1 takes both remaining pieces (2, 3),
+    // triggering Endgame (remaining 2 <= in_flight 2), and Peer 2 duplicates both within its
+    // pipeline cap of 2.
     let mut rng = Xorshift64Star::new(21);
-    let reqs = leecher.fill_requests(1, &mut rng);
+    let reqs = leecher.fill_requests(2, &mut rng);
     assert!(leecher.is_endgame());
     assert_eq!(leecher.endgame_activations, 1);
     assert_eq!(reqs.len(), 4);
+    assert_eq!(leecher.peer_in_flight.get(&1).map(BTreeSet::len), Some(2));
+    assert_eq!(leecher.peer_in_flight.get(&2).map(BTreeSet::len), Some(2));
     assert_eq!(leecher.in_flight.get(&2).map(BTreeSet::len), Some(2));
     assert_eq!(leecher.in_flight.get(&3).map(BTreeSet::len), Some(2));
 
@@ -122,6 +124,42 @@ fn endgame_broadcasts_duplicates_and_emits_cancel_on_first_verified_receipt() {
     let _ = leecher.handle_piece(2, 3, piece3, &meta, 600);
     assert!(leecher.is_seeder());
     assert!(!leecher.is_endgame());
+}
+
+#[test]
+fn endgame_respects_max_pipeline_per_peer_and_duplicates_when_slot_opens() {
+    let meta = TorrentMeta::generate(4, 256, 33).expect("meta");
+    let mut leecher = Peer::new_leecher(0, 33, 4, &[0, 1, 2]);
+    let full_bf = Bitfield::full(4);
+    let _ = leecher.handle_bitfield(1, full_bf.clone());
+    let _ = leecher.handle_bitfield(2, full_bf);
+    leecher.handle_unchoke(1);
+    leecher.handle_unchoke(2);
+
+    for idx in 0..2u32 {
+        let data = meta.piece_bytes(idx as usize).expect("piece").to_vec();
+        let _ = leecher.handle_piece(1, idx, data, &meta, 100);
+    }
+
+    // With pipeline depth 1 and 2 missing pieces across 2 neighbors, each neighbor gets 1 piece
+    // and Endgame must not exceed pipeline depth 1 on either neighbor.
+    let mut rng = Xorshift64Star::new(33);
+    let reqs = leecher.fill_requests(1, &mut rng);
+    assert!(leecher.is_endgame());
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(leecher.peer_in_flight.get(&1).map(BTreeSet::len), Some(1));
+    assert_eq!(leecher.peer_in_flight.get(&2).map(BTreeSet::len), Some(1));
+
+    // Once Peer 1 delivers its piece, its slot frees and Endgame duplicates the final piece to Peer 1.
+    let p1_piece = *leecher.peer_in_flight[&1].iter().next().expect("p1 piece");
+    let p2_piece = *leecher.peer_in_flight[&2].iter().next().expect("p2 piece");
+    let data = meta.piece_bytes(p1_piece as usize).expect("data").to_vec();
+    let _ = leecher.handle_piece(1, p1_piece, data, &meta, 300);
+    let follow = leecher.fill_requests(1, &mut rng);
+    assert_eq!(follow.len(), 1);
+    assert_eq!(follow[0].to, 1);
+    assert_eq!(follow[0].msg, Message::Request { piece: p2_piece });
+    assert_eq!(leecher.in_flight.get(&p2_piece).map(BTreeSet::len), Some(2));
 }
 
 #[test]
