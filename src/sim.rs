@@ -516,6 +516,9 @@ impl Swarm {
 
     /// Runs the discrete-event loop until all peers complete or the queue drains.
     pub fn run(&mut self) -> Result<SwarmSummary, SimError> {
+        if self.completion_order.len() == self.config.peer_count {
+            return Ok(self.summary());
+        }
         while let Some(ev) = self.queue.pop() {
             if ev.time_ms > self.config.max_sim_time_ms {
                 return Err(SimError::MaxTimeExceeded {

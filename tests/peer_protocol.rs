@@ -140,9 +140,12 @@ fn swarm_with_tit_for_tat_completes_all_20_peers_deterministically() {
         ..SwarmConfig::default()
     };
 
-    let s1 = Swarm::new(cfg.clone()).expect("s1").run().expect("run 1");
+    let mut swarm1 = Swarm::new(cfg.clone()).expect("s1");
+    let s1 = swarm1.run().expect("run 1");
+    let s1_repeat = swarm1.run().expect("idempotent second run");
     let s2 = Swarm::new(cfg).expect("s2").run().expect("run 2");
 
+    assert_eq!(s1, s1_repeat);
     assert_eq!(s1, s2);
     assert!(s1.all_complete);
     assert_eq!(s1.completed_peers, 20);
