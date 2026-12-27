@@ -1,4 +1,6 @@
-//! Packed 64-bit word bitfield tracking verified torrent pieces.
+//! Packed 64-bit word bitfield, neighbor piece availability tracker, Rarest-First, and Endgame.
+
+use std::collections::BTreeMap;
 
 /// Compact bitset storing piece ownership in 64-bit words.
 ///
@@ -160,6 +162,117 @@ fn last_word_mask(len: usize) -> u64 {
         u64::MAX
     } else {
         (1u64 << rem) - 1
+    }
+}
+
+/// Tracks neighbor bitfields and exact per-piece swarm availability without double-counting.
+#[derive(Debug, Clone)]
+pub struct PieceTracker {
+    piece_count: usize,
+    availability: Vec<u32>,
+    neighbor_bits: BTreeMap<u32, Bitfield>,
+}
+
+impl PieceTracker {
+    /// Creates an empty tracker initialized for all distinct neighbor IDs (excluding `self_id`).
+    #[must_use]
+    pub fn new(piece_count: usize, neighbors: &[u32], self_id: u32) -> Self {
+        let mut neighbor_bits = BTreeMap::new();
+        for &nb in neighbors {
+            if nb != self_id {
+                neighbor_bits.insert(nb, Bitfield::new(piece_count));
+            }
+        }
+        Self {
+            piece_count,
+            availability: vec![0u32; piece_count],
+            neighbor_bits,
+        }
+    }
+
+    /// Returns the number of tracked pieces.
+    #[must_use]
+    pub fn piece_count(&self) -> usize {
+        self.piece_count
+    }
+
+    /// Returns per-piece neighbor availability counts across `0..piece_count`.
+    #[must_use]
+    pub fn availability(&self) -> &[u32] {
+        &self.availability
+    }
+
+    /// Returns the availability count for `piece_idx`, or `0` if out of bounds.
+    #[must_use]
+    pub fn count_for(&self, piece_idx: usize) -> u32 {
+        self.availability.get(piece_idx).copied().unwrap_or(0)
+    }
+
+    /// Returns `true` if `neighbor` is tracked by this peer.
+    #[must_use]
+    pub fn has_neighbor(&self, neighbor: u32) -> bool {
+        self.neighbor_bits.contains_key(&neighbor)
+    }
+
+    /// Returns a read-only reference to `neighbor`'s known bitfield.
+    #[must_use]
+    pub fn neighbor_bitfield(&self, neighbor: u32) -> Option<&Bitfield> {
+        self.neighbor_bits.get(&neighbor)
+    }
+
+    /// Iterates tracked neighbor IDs in ascending deterministic order.
+    pub fn neighbor_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.neighbor_bits.keys().copied()
+    }
+
+    /// Applies a full `Bitfield` announcement from `neighbor`, updating availability idempotently.
+    pub fn on_bitfield(&mut self, neighbor: u32, bf: Bitfield) -> bool {
+        if bf.len() != self.piece_count {
+            return false;
+        }
+        let Some(old) = self.neighbor_bits.get_mut(&neighbor) else {
+            return false;
+        };
+
+        let word_count = self.piece_count.div_ceil(64);
+        let final_mask = last_word_mask(self.piece_count);
+        for w in 0..word_count {
+            let old_w = old.words()[w];
+            let new_w = bf.words()[w];
+            let mask = if w + 1 == word_count {
+                final_mask
+            } else {
+                u64::MAX
+            };
+            let mut added = (new_w & !old_w) & mask;
+            while added != 0 {
+                let idx = w * 64 + added.trailing_zeros() as usize;
+                self.availability[idx] = self.availability[idx].saturating_add(1);
+                added &= added - 1;
+            }
+            let mut removed = (old_w & !new_w) & mask;
+            while removed != 0 {
+                let idx = w * 64 + removed.trailing_zeros() as usize;
+                self.availability[idx] = self.availability[idx].saturating_sub(1);
+                removed &= removed - 1;
+            }
+        }
+        *old = bf;
+        true
+    }
+
+    /// Applies an incremental `Have` announcement from `neighbor`, updating availability idempotently.
+    pub fn on_have(&mut self, neighbor: u32, piece_idx: usize) -> bool {
+        if piece_idx >= self.piece_count {
+            return false;
+        }
+        let Some(nb_bf) = self.neighbor_bits.get_mut(&neighbor) else {
+            return false;
+        };
+        if nb_bf.set(piece_idx) {
+            self.availability[piece_idx] = self.availability[piece_idx].saturating_add(1);
+        }
+        true
     }
 }
 
