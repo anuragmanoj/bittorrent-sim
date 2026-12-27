@@ -2,6 +2,7 @@
 
 //! Deterministic clean-room BitTorrent swarm and Kademlia DHT simulator.
 
+pub mod dht;
 pub mod peer;
 pub mod piece;
 pub mod prng;

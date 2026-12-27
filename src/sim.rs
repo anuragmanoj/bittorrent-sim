@@ -4,6 +4,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt;
 
+use crate::dht::{DhtNetwork, NodeId, DEFAULT_ALPHA, DEFAULT_K};
 use crate::peer::{Message, Outbound, Peer};
 use crate::prng::Xorshift64Star;
 use crate::sha256::{self, Hasher};
@@ -452,6 +453,9 @@ pub struct SwarmSummary {
     pub completion_ticks_ms: Vec<u64>,
     pub torrent_root_hash: [u8; 32],
     pub swarm_state_hash: [u8; 32],
+    pub dht_nodes: usize,
+    pub dht_lookup_hops: usize,
+    pub dht_lookup_found: bool,
 }
 
 /// Deterministic discrete-event swarm coordinator.
@@ -463,6 +467,7 @@ pub struct Swarm {
     rng: Xorshift64Star,
     meta: TorrentMeta,
     peers: Vec<Peer>,
+    dht: DhtNetwork,
     completion_order: Vec<PeerId>,
     events_processed: u64,
 }
@@ -485,6 +490,13 @@ impl Swarm {
             ));
         }
 
+        let mut dht = DhtNetwork::new(DEFAULT_K, DEFAULT_ALPHA).map_err(SimError::InvalidConfig)?;
+        let seeder_nid = NodeId(peers[0].node_id);
+        dht.add_node(seeder_nid);
+        for peer in peers.iter().skip(1) {
+            dht.bootstrap_node(NodeId(peer.node_id), &seeder_nid);
+        }
+
         let mut queue = EventQueue::new();
         queue.push(0, SimEvent::Bootstrap)?;
         queue.push(config.unchoke_interval_ms, SimEvent::UnchokeTick)?;
@@ -497,6 +509,7 @@ impl Swarm {
             queue,
             meta,
             peers,
+            dht,
             completion_order: vec![0],
             events_processed: 0,
         })
@@ -512,6 +525,12 @@ impl Swarm {
     #[must_use]
     pub fn peers(&self) -> &[Peer] {
         &self.peers
+    }
+
+    /// Returns a read-only reference to the swarm's Kademlia DHT overlay.
+    #[must_use]
+    pub fn dht(&self) -> &DhtNetwork {
+        &self.dht
     }
 
     /// Runs the discrete-event loop until all peers complete or the queue drains.
@@ -729,6 +748,12 @@ impl Swarm {
             }
         }
 
+        let seeder_nid = NodeId(self.peers[0].node_id);
+        let last_nid = NodeId(self.peers[self.peers.len() - 1].node_id);
+        let lookup = self.dht.find_node(&seeder_nid, &last_nid);
+        let dht_lookup_hops = lookup.as_ref().map_or(0, |r| r.hops);
+        let dht_lookup_found = lookup.as_ref().is_some_and(|r| r.found_exact);
+
         SwarmSummary {
             seed: self.config.seed,
             peers: self.config.peer_count,
@@ -747,6 +772,9 @@ impl Swarm {
             completion_ticks_ms,
             torrent_root_hash: self.meta.root_hash,
             swarm_state_hash: hasher.finalize(),
+            dht_nodes: self.dht.len(),
+            dht_lookup_hops,
+            dht_lookup_found,
         }
     }
 }
