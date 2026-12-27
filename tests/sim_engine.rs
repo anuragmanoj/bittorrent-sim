@@ -123,6 +123,7 @@ fn config_validation_rejects_invalid_bounds() {
 
     assert!(TorrentMeta::generate(usize::MAX, 1, 42).is_err());
     assert!(TorrentMeta::generate(1, usize::MAX, 42).is_err());
+    assert!(TorrentMeta::generate(268_435_456, 1, 42).is_err());
 }
 
 #[test]
@@ -133,6 +134,8 @@ fn sub_millisecond_and_fractional_transfers_round_up_for_bandwidth_conservation(
     assert_eq!(transfer_time_ms(0, 64, 256), Ok(0));
     // 9 bytes at 64 kbps = 72000 / 64000 = 1.125 ms -> rounds up to 2 ms.
     assert_eq!(transfer_time_ms(9, 64, 256), Ok(2));
+    // Extreme high bandwidth stays overflow-free and still takes >= 1 ms for non-empty payload.
+    assert_eq!(transfer_time_ms(1, u64::MAX, u64::MAX), Ok(1));
 
     let cfg = SwarmConfig {
         up_kbps: 64,

@@ -162,10 +162,13 @@ impl<T> EventQueue<T> {
     }
 }
 
+/// Maximum piece count allowed in memory (`1_048_576` pieces).
+pub const MAX_PIECE_COUNT: usize = 1_048_576;
+
 /// Maximum piece length allowed by [`TorrentMeta::generate`] and [`SwarmConfig`].
 pub const MAX_PIECE_LEN: usize = 64 * 1024 * 1024;
 
-/// Maximum total torrent byte size allowed in memory (`256 MiB`).
+/// Maximum aggregate torrent memory (payload + hashes + headers) allowed (`256 MiB`).
 pub const MAX_TORRENT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Authoritative torrent metadata and SHA-256 piece hashes.
@@ -181,9 +184,10 @@ pub struct TorrentMeta {
 impl TorrentMeta {
     /// Generates deterministic torrent pieces and FIPS 180-4 SHA-256 hashes from `seed`.
     pub fn generate(piece_count: usize, piece_len: usize, seed: u64) -> Result<Self, SimError> {
-        if piece_count == 0 || u32::try_from(piece_count).is_err() {
+        if piece_count == 0 || piece_count > MAX_PIECE_COUNT || u32::try_from(piece_count).is_err()
+        {
             return Err(SimError::InvalidConfig(
-                "piece_count must be between 1 and u32::MAX",
+                "piece_count must be between 1 and MAX_PIECE_COUNT",
             ));
         }
         if piece_len == 0 || piece_len > MAX_PIECE_LEN {
@@ -191,13 +195,16 @@ impl TorrentMeta {
                 "piece_len must be between 1 and 64 MiB",
             ));
         }
-        let total_bytes = piece_count
-            .checked_mul(piece_len)
+        let per_piece_overhead = std::mem::size_of::<[u8; 32]>() + std::mem::size_of::<Vec<u8>>();
+        let per_piece_total = piece_len
+            .checked_add(per_piece_overhead)
+            .ok_or(SimError::InvalidConfig("piece memory calculation overflow"))?;
+        piece_count
+            .checked_mul(per_piece_total)
             .filter(|&n| n <= MAX_TORRENT_BYTES)
             .ok_or(SimError::InvalidConfig(
-                "total torrent size exceeds 256 MiB limit",
+                "aggregate torrent memory exceeds 256 MiB limit",
             ))?;
-        let _ = total_bytes;
 
         let mut rng = Xorshift64Star::new(seed ^ TORRENT_SEED_MASK);
         let mut pieces = Vec::new();
@@ -290,23 +297,24 @@ impl SwarmConfig {
                 "peer_count must be between 2 and u32::MAX",
             ));
         }
-        if self.piece_count == 0 || u32::try_from(self.piece_count).is_err() {
+        if self.piece_count == 0
+            || self.piece_count > MAX_PIECE_COUNT
+            || u32::try_from(self.piece_count).is_err()
+        {
             return Err(SimError::InvalidConfig(
-                "piece_count must be between 1 and u32::MAX",
+                "piece_count must be between 1 and MAX_PIECE_COUNT",
             ));
         }
-        if self.piece_len == 0 || self.piece_len > 64 * 1024 * 1024 {
+        if self.piece_len == 0 || self.piece_len > MAX_PIECE_LEN {
             return Err(SimError::InvalidConfig(
                 "piece_len must be between 1 and 64 MiB",
             ));
         }
-        if self.up_kbps == 0 || self.up_kbps.checked_mul(1000).is_none() {
-            return Err(SimError::InvalidConfig("up_kbps must be >= 1 and fit bps"));
+        if self.up_kbps == 0 {
+            return Err(SimError::InvalidConfig("up_kbps must be >= 1"));
         }
-        if self.down_kbps == 0 || self.down_kbps.checked_mul(1000).is_none() {
-            return Err(SimError::InvalidConfig(
-                "down_kbps must be >= 1 and fit bps",
-            ));
+        if self.down_kbps == 0 {
+            return Err(SimError::InvalidConfig("down_kbps must be >= 1"));
         }
         if self.unchoke_slots == 0 {
             return Err(SimError::InvalidConfig("unchoke_slots must be >= 1"));
@@ -347,7 +355,8 @@ pub struct TransferSchedule {
     pub deliver_ms: u64,
 }
 
-/// Computes ceiling serialization delay `ceil((bytes * 8 * 1000) / min(sender_up_bps, receiver_down_bps))`.
+/// Computes ceiling serialization delay `ceil((bytes * 8 * 1000) / min(sender_up_bps, receiver_down_bps))`
+/// which simplifies identically to `ceil((bytes * 8) / min(sender_up_kbps, receiver_down_kbps))`.
 ///
 /// Ceiling rounding guarantees non-empty transfers consume at least 1 ms so links never exceed
 /// their configured bandwidth caps via sub-millisecond transfers.
@@ -357,14 +366,13 @@ pub fn transfer_time_ms(
     receiver_down_kbps: u64,
 ) -> Result<u64, SimError> {
     let min_kbps = sender_up_kbps.min(receiver_down_kbps);
-    let rate_bps = min_kbps
-        .checked_mul(1000)
-        .filter(|&r| r > 0)
-        .ok_or(SimError::InvalidConfig("link bandwidth must be > 0"))?;
-    let bits_ms = (bytes as u128)
-        .checked_mul(8_000)
+    if min_kbps == 0 {
+        return Err(SimError::InvalidConfig("link bandwidth must be > 0"));
+    }
+    let bits = (bytes as u128)
+        .checked_mul(8)
         .ok_or(SimError::TimeOverflow)?;
-    let tx_ms = bits_ms.div_ceil(u128::from(rate_bps));
+    let tx_ms = bits.div_ceil(u128::from(min_kbps));
     u64::try_from(tx_ms).map_err(|_| SimError::TimeOverflow)
 }
 
