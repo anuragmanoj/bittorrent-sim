@@ -48,9 +48,10 @@ python3 benchmarks/bench.py --peers 20 --pieces 64 --seed 42 --verify-match
 See `benchmarks/results/latest.json` and `benchmarks/results/latest.md`:
 
 - **Bit-exact cross-language match:** `PASS` (`36,191` events, `1,216` verified pieces, `477` Endgame cancels, `67,240 ms` simulated completion, `swarm_state_hash=2ae8dd5f69d12012b2d4dd07c44083d8a7be0f2f94b4d10db143fb5894e8e108`)
-- **Rust release CLI (`bittorrent-sim`):** `26.04 ms` median (`25.98 ms` mean)
-- **Pure-Python subprocess baseline:** `220.49 ms` median (`219.81 ms` mean)
-- **Measured speedup:** `8.47x` (`6.94x` vs `180.78 ms` in-process Python baseline)
+- **Rust release CLI (`bittorrent-sim`):** `27.39 ms` median (`27.59 ms` mean)
+- **Pure-Python subprocess baseline:** `226.49 ms` median (`228.15 ms` mean)
+- **Pure-Python in-process baseline:** `174.72 ms` median (`174.62 ms` mean)
+- **Measured speedup:** `8.27x` vs Python subprocess (`6.38x` vs in-process Python)
 
 ## Architecture
 

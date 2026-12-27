@@ -761,7 +761,11 @@ class Peer:
 
 
 def transfer_time_ms(bytes_len: int, up_kbps: int, down_kbps: int) -> int:
+    if bytes_len < 0:
+        raise ValueError("bytes_len must be >= 0")
     min_kbps = min(up_kbps, down_kbps)
+    if min_kbps <= 0:
+        raise ValueError("link bandwidth must be > 0")
     bits = bytes_len * 8
     return (bits + min_kbps - 1) // min_kbps if bits > 0 else 0
 
@@ -932,15 +936,19 @@ def run_python_sim(cfg: SwarmConfig) -> dict[str, Any]:
 def timed_subprocess(cmd: list[str], runs: int) -> tuple[dict[str, Any], list[float]]:
     # One unmeasured warmup absorbs OS binary/interpreter page-cache startup.
     warmup = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=60)
-    last_payload: dict[str, Any] = json.loads(warmup.stdout.strip())
+    expected_payload: dict[str, Any] = json.loads(warmup.stdout.strip())
     samples_ms: list[float] = []
-    for _ in range(runs):
+    for run_idx in range(runs):
         t0 = time.perf_counter()
         proc = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=60)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         samples_ms.append(elapsed_ms)
-        last_payload = json.loads(proc.stdout.strip())
-    return last_payload, samples_ms
+        payload = json.loads(proc.stdout.strip())
+        if payload != expected_payload:
+            raise AssertionError(
+                f"nondeterministic subprocess output on run {run_idx + 1} for {cmd[0]}"
+            )
+    return expected_payload, samples_ms
 
 
 def verify_exact_match(rust_res: dict[str, Any], py_res: dict[str, Any], peers: int, pieces: int) -> None:
@@ -952,6 +960,11 @@ def verify_exact_match(rust_res: dict[str, Any], py_res: dict[str, Any], peers: 
         raise AssertionError("completion_order/ticks length mismatch")
     if rust_res["completion_order"][0] != 0:
         raise AssertionError("initial seeder (peer 0) must be first in completion_order")
+    if sorted(rust_res["completion_order"]) != list(range(peers)):
+        raise AssertionError("completion_order must be a permutation of 0..peers")
+    ticks = rust_res["completion_ticks_ms"]
+    if any(ticks[i] > ticks[i + 1] for i in range(len(ticks) - 1)):
+        raise AssertionError("completion_ticks_ms must be nondecreasing")
     if not rust_res["dht_lookup_found"]:
         raise AssertionError("expected Kademlia DHT lookup to locate target peer")
     expected_verified = (peers - 1) * pieces
@@ -1005,7 +1018,7 @@ def write_results(out_dir: Path, report: dict[str, Any]) -> None:
             "|---|---:|---:|---:|",
             f"| Rust release CLI (`bittorrent-sim`) | {report['rust_ms']:.2f} | {report['rust_mean_ms']:.2f} | {report['speedup']:.2f}x |",
             f"| Pure-Python subprocess baseline | {report['python_ms']:.2f} | {report['python_mean_ms']:.2f} | 1.00x |",
-            f"| Pure-Python in-process baseline | {report['python_inproc_ms']:.2f} | {report['python_inproc_ms']:.2f} | — |",
+            f"| Pure-Python in-process baseline | {report['python_inproc_ms']:.2f} | {report['python_inproc_mean_ms']:.2f} | — |",
             "",
         ]
     )
@@ -1088,9 +1101,17 @@ def main() -> int:
         args.runs,
     )
 
-    t0 = time.perf_counter()
-    py_inproc = run_python_sim(cfg)
-    py_inproc_ms = (time.perf_counter() - t0) * 1000.0
+    py_inproc_warmup = run_python_sim(cfg)
+    py_inproc_samples: list[float] = []
+    for run_idx in range(args.runs):
+        t0 = time.perf_counter()
+        res = run_python_sim(cfg)
+        py_inproc_samples.append((time.perf_counter() - t0) * 1000.0)
+        if res != py_inproc_warmup:
+            raise AssertionError(f"nondeterministic in-process Python run {run_idx + 1}")
+    py_inproc = py_inproc_warmup
+    py_inproc_ms = statistics.median(py_inproc_samples)
+    py_inproc_mean_ms = statistics.mean(py_inproc_samples)
 
     if args.verify_match:
         verify_exact_match(rust_res, py_res, args.peers, args.pieces)
@@ -1125,6 +1146,7 @@ def main() -> int:
         "python_ms": round(py_med, 3),
         "python_mean_ms": round(statistics.mean(py_samples), 3),
         "python_inproc_ms": round(py_inproc_ms, 3),
+        "python_inproc_mean_ms": round(py_inproc_mean_ms, 3),
         "speedup": round(speedup, 2),
     }
 

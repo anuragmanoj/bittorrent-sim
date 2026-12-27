@@ -7,6 +7,6 @@
 
 | Implementation | Median Wall-Clock (ms) | Mean Wall-Clock (ms) | Speedup vs Python Subprocess |
 |---|---:|---:|---:|
-| Rust release CLI (`bittorrent-sim`) | 26.04 | 25.98 | 8.47x |
-| Pure-Python subprocess baseline | 220.49 | 219.81 | 1.00x |
-| Pure-Python in-process baseline | 180.78 | 180.78 | — |
+| Rust release CLI (`bittorrent-sim`) | 27.39 | 27.59 | 8.27x |
+| Pure-Python subprocess baseline | 226.49 | 228.15 | 1.00x |
+| Pure-Python in-process baseline | 174.72 | 174.62 | — |
