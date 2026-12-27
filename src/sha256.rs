@@ -78,13 +78,16 @@ const ROUND_CONSTANTS: [u32; 64] = [
     0xc671_78f2,
 ];
 
+/// Maximum message length in bytes allowed by FIPS 180-4 SHA-256 (`2^61 - 1` bytes).
+pub const MAX_INPUT_BYTES: u64 = u64::MAX / 8;
+
 /// Streaming FIPS 180-4 SHA-256 hasher.
 #[derive(Debug, Clone)]
 pub struct Hasher {
     state: [u32; 8],
     buffer: [u8; 64],
     buf_len: usize,
-    total_bytes: u128,
+    total_bytes: u64,
 }
 
 impl Default for Hasher {
@@ -105,16 +108,24 @@ impl Hasher {
         }
     }
 
-    /// Feeds arbitrary bytes into the hash state.
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u128);
+    /// Feeds bytes into the hash state, returning an error without mutating state
+    /// if cumulative input length would exceed [`MAX_INPUT_BYTES`].
+    pub fn try_update(&mut self, mut data: &[u8]) -> Result<(), &'static str> {
+        let add = u64::try_from(data.len())
+            .map_err(|_| "SHA-256 input exceeds FIPS 180-4 maximum length")?;
+        let next_total = self
+            .total_bytes
+            .checked_add(add)
+            .filter(|&n| n <= MAX_INPUT_BYTES)
+            .ok_or("SHA-256 input exceeds FIPS 180-4 maximum length")?;
+        self.total_bytes = next_total;
 
         if self.buf_len > 0 {
             let need = 64 - self.buf_len;
             if data.len() < need {
                 self.buffer[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
                 self.buf_len += data.len();
-                return;
+                return Ok(());
             }
             self.buffer[self.buf_len..64].copy_from_slice(&data[..need]);
             compress(&mut self.state, &self.buffer);
@@ -133,12 +144,21 @@ impl Hasher {
             self.buffer[..data.len()].copy_from_slice(data);
             self.buf_len = data.len();
         }
+        Ok(())
+    }
+
+    /// Feeds arbitrary bytes into the hash state.
+    ///
+    /// Panics if cumulative input exceeds [`MAX_INPUT_BYTES`].
+    pub fn update(&mut self, data: &[u8]) {
+        self.try_update(data)
+            .expect("SHA-256 input exceeds FIPS 180-4 maximum length");
     }
 
     /// Consumes the hasher, applies FIPS 180-4 padding, and returns the 32-byte digest.
     #[must_use]
     pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = (self.total_bytes.wrapping_mul(8)) as u64;
+        let bit_len = self.total_bytes * 8;
 
         self.buffer[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -250,5 +270,22 @@ mod tests {
             )),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn enforces_fips_180_4_max_input_length() {
+        let mut h = Hasher::new();
+        h.total_bytes = MAX_INPUT_BYTES - 1;
+        assert!(h.try_update(&[0x42]).is_ok());
+        assert_eq!(h.total_bytes, MAX_INPUT_BYTES);
+        assert_eq!(h.buf_len, 1);
+
+        let snap_state = h.state;
+        let snap_buf = h.buffer;
+        assert!(h.try_update(&[0x99]).is_err());
+        assert_eq!(h.total_bytes, MAX_INPUT_BYTES);
+        assert_eq!(h.buf_len, 1);
+        assert_eq!(h.state, snap_state);
+        assert_eq!(h.buffer, snap_buf);
     }
 }
