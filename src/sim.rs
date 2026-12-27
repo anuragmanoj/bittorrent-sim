@@ -4,7 +4,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::fmt;
 
-use crate::piece::Bitfield;
+use crate::peer::{Message, Outbound, Peer};
 use crate::prng::Xorshift64Star;
 use crate::sha256::{self, Hasher};
 
@@ -416,17 +416,20 @@ pub fn reserve_transfer(
 /// Discrete-event payload variants processed by [`Swarm`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimEvent {
-    /// Schedules the initial piece transfers from the bootstrap seeder.
+    /// Announces the initial seeder's bitfield to all peers.
     Bootstrap,
-    /// Delivers a serialized piece payload across a reserved peer link.
-    PieceTransfer {
+    /// Delivers a wire protocol message between two peers.
+    DeliverMessage {
         from: PeerId,
         to: PeerId,
-        piece_index: u32,
-        data: Vec<u8>,
+        msg: Message,
     },
-    /// Notifies a peer that its upload link finished transmitting and can schedule more work.
+    /// Notifies a peer that its upload link finished transmitting and can pump the next upload.
     UploadReady { peer: PeerId },
+    /// Periodic `T_unchoke` Tit-for-Tat choking round across all peers.
+    UnchokeTick,
+    /// Periodic `T_opt` optimistic unchoke rotation across all peers.
+    OptUnchokeTick,
 }
 
 /// Summary telemetry emitted at the end of a swarm simulation run.
@@ -442,18 +445,13 @@ pub struct SwarmSummary {
     pub events_processed: u64,
     pub pieces_verified: u64,
     pub pieces_rejected: u64,
+    pub cancels_sent: u64,
+    pub unchoke_rounds: u64,
+    pub opt_unchoke_rounds: u64,
     pub completion_order: Vec<PeerId>,
     pub completion_ticks_ms: Vec<u64>,
     pub torrent_root_hash: [u8; 32],
     pub swarm_state_hash: [u8; 32],
-}
-
-#[derive(Debug, Clone)]
-struct BootstrapPeer {
-    bitfield: Bitfield,
-    link: LinkState,
-    completed_at_ms: Option<u64>,
-    upload_busy: bool,
 }
 
 /// Deterministic discrete-event swarm coordinator.
@@ -462,13 +460,11 @@ pub struct Swarm {
     config: SwarmConfig,
     clock: SimClock,
     queue: EventQueue<SimEvent>,
+    rng: Xorshift64Star,
     meta: TorrentMeta,
-    peers: Vec<BootstrapPeer>,
-    in_flight: Vec<Vec<bool>>,
+    peers: Vec<Peer>,
     completion_order: Vec<PeerId>,
     events_processed: u64,
-    pieces_verified: u64,
-    pieces_rejected: u64,
 }
 
 impl Swarm {
@@ -476,38 +472,33 @@ impl Swarm {
     pub fn new(config: SwarmConfig) -> Result<Self, SimError> {
         config.validate()?;
         let meta = TorrentMeta::generate(config.piece_count, config.piece_len, config.seed)?;
+        let all_ids: Vec<PeerId> = (0..config.peer_count as PeerId).collect();
         let mut peers = Vec::with_capacity(config.peer_count);
 
-        peers.push(BootstrapPeer {
-            bitfield: Bitfield::full(config.piece_count),
-            link: LinkState::default(),
-            completed_at_ms: Some(0),
-            upload_busy: false,
-        });
-        for _ in 1..config.peer_count {
-            peers.push(BootstrapPeer {
-                bitfield: Bitfield::new(config.piece_count),
-                link: LinkState::default(),
-                completed_at_ms: None,
-                upload_busy: false,
-            });
+        peers.push(Peer::new_seeder(0, config.seed, &meta, &all_ids));
+        for id in 1..config.peer_count as PeerId {
+            peers.push(Peer::new_leecher(
+                id,
+                config.seed,
+                config.piece_count,
+                &all_ids,
+            ));
         }
 
-        let in_flight = vec![vec![false; config.piece_count]; config.peer_count];
         let mut queue = EventQueue::new();
         queue.push(0, SimEvent::Bootstrap)?;
+        queue.push(config.unchoke_interval_ms, SimEvent::UnchokeTick)?;
+        queue.push(config.opt_unchoke_interval_ms, SimEvent::OptUnchokeTick)?;
 
         Ok(Self {
+            rng: Xorshift64Star::new(config.seed),
             config,
             clock: SimClock::new(),
             queue,
             meta,
             peers,
-            in_flight,
             completion_order: vec![0],
             events_processed: 0,
-            pieces_verified: 0,
-            pieces_rejected: 0,
         })
     }
 
@@ -517,7 +508,13 @@ impl Swarm {
         &self.meta
     }
 
-    /// Runs the discrete-event loop until completion or queue exhaustion.
+    /// Returns a read-only slice of swarm peers.
+    #[must_use]
+    pub fn peers(&self) -> &[Peer] {
+        &self.peers
+    }
+
+    /// Runs the discrete-event loop until all peers complete or the queue drains.
     pub fn run(&mut self) -> Result<SwarmSummary, SimError> {
         while let Some(ev) = self.queue.pop() {
             if ev.time_ms > self.config.max_sim_time_ms {
@@ -530,42 +527,49 @@ impl Swarm {
 
             match ev.payload {
                 SimEvent::Bootstrap => {
-                    self.schedule_next_upload(0)?;
+                    let seeder_bf = self.peers[0].bitfield.clone();
+                    let outbound: Vec<Outbound> = (1..self.config.peer_count as PeerId)
+                        .map(|to| Outbound {
+                            to,
+                            msg: Message::Bitfield(seeder_bf.clone()),
+                        })
+                        .collect();
+                    self.enqueue_control(0, outbound)?;
+                }
+                SimEvent::DeliverMessage { from, to, msg } => {
+                    self.dispatch_message(from, to, msg)?;
                 }
                 SimEvent::UploadReady { peer } => {
                     self.peers[peer as usize].upload_busy = false;
-                    self.schedule_next_upload(peer)?;
+                    self.try_start_upload(peer)?;
                 }
-                SimEvent::PieceTransfer {
-                    from: _,
-                    to,
-                    piece_index,
-                    data,
-                } => {
-                    let idx = piece_index as usize;
-                    self.in_flight[to as usize][idx] = false;
-                    if !self.peers[to as usize].bitfield.get(idx) {
-                        if self.meta.verify_piece(idx, &data) {
-                            self.peers[to as usize].bitfield.set(idx);
-                            self.pieces_verified += 1;
-                            if self.peers[to as usize].bitfield.is_complete()
-                                && self.peers[to as usize].completed_at_ms.is_none()
-                            {
-                                self.peers[to as usize].completed_at_ms = Some(self.clock.now_ms());
-                                self.completion_order.push(to);
-                            }
-                            if !self.peers[to as usize].upload_busy {
-                                self.schedule_next_upload(to)?;
-                            }
-                        } else {
-                            self.pieces_rejected += 1;
-                        }
+                SimEvent::UnchokeTick => {
+                    let slots = self.config.unchoke_slots;
+                    for pid in 0..self.peers.len() {
+                        let out = self.peers[pid].run_unchoke_round(slots, &mut self.rng);
+                        self.enqueue_control(pid as PeerId, out)?;
                     }
-                    // Allow any idle peers with useful pieces to pick up remaining work.
-                    for p in 0..self.peers.len() {
-                        if !self.peers[p].upload_busy && self.peers[p].bitfield.count() > 0 {
-                            self.schedule_next_upload(p as PeerId)?;
-                        }
+                    if self.completion_order.len() < self.config.peer_count {
+                        let next_t = self
+                            .clock
+                            .now_ms()
+                            .checked_add(self.config.unchoke_interval_ms)
+                            .ok_or(SimError::TimeOverflow)?;
+                        self.queue.push(next_t, SimEvent::UnchokeTick)?;
+                    }
+                }
+                SimEvent::OptUnchokeTick => {
+                    for pid in 0..self.peers.len() {
+                        let out = self.peers[pid].run_opt_unchoke_round(&mut self.rng);
+                        self.enqueue_control(pid as PeerId, out)?;
+                    }
+                    if self.completion_order.len() < self.config.peer_count {
+                        let next_t = self
+                            .clock
+                            .now_ms()
+                            .checked_add(self.config.opt_unchoke_interval_ms)
+                            .ok_or(SimError::TimeOverflow)?;
+                        self.queue.push(next_t, SimEvent::OptUnchokeTick)?;
                     }
                 }
             }
@@ -578,45 +582,95 @@ impl Swarm {
         Ok(self.summary())
     }
 
-    fn schedule_next_upload(&mut self, sender_id: PeerId) -> Result<(), SimError> {
+    fn dispatch_message(&mut self, from: PeerId, to: PeerId, msg: Message) -> Result<(), SimError> {
+        let idx = to as usize;
+        let max_pipe = self.config.max_pipeline_per_peer;
+        let slots = self.config.unchoke_slots;
+        let now_ms = self.clock.now_ms();
+        let mut out = Vec::new();
+
+        match msg {
+            Message::Bitfield(bf) => {
+                out.extend(self.peers[idx].handle_bitfield(from, bf));
+                out.extend(self.peers[idx].fill_requests(max_pipe));
+            }
+            Message::Have { piece } => {
+                out.extend(self.peers[idx].handle_have(from, piece));
+                out.extend(self.peers[idx].fill_requests(max_pipe));
+            }
+            Message::Interested => {
+                out.extend(self.peers[idx].handle_interested(from, slots));
+            }
+            Message::NotInterested => {
+                out.extend(self.peers[idx].handle_not_interested(from, slots));
+            }
+            Message::Choke => {
+                self.peers[idx].handle_choke(from);
+                out.extend(self.peers[idx].fill_requests(max_pipe));
+            }
+            Message::Unchoke => {
+                self.peers[idx].handle_unchoke(from);
+                out.extend(self.peers[idx].fill_requests(max_pipe));
+            }
+            Message::Request { piece } => {
+                if self.peers[idx].handle_request(from, piece) {
+                    self.try_start_upload(to)?;
+                }
+            }
+            Message::Cancel { piece } => {
+                self.peers[idx].handle_cancel(from, piece);
+            }
+            Message::Piece { index, data } => {
+                let was_complete = self.peers[idx].completed_at_ms.is_some();
+                out.extend(self.peers[idx].handle_piece(from, index, data, &self.meta, now_ms));
+                if !was_complete && self.peers[idx].completed_at_ms.is_some() {
+                    self.completion_order.push(to);
+                }
+                out.extend(self.peers[idx].fill_requests(max_pipe));
+            }
+        }
+
+        self.enqueue_control(to, out)
+    }
+
+    fn enqueue_control(&mut self, from: PeerId, messages: Vec<Outbound>) -> Result<(), SimError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let deliver_ms = self
+            .clock
+            .now_ms()
+            .checked_add(self.config.rtt_ms / 2)
+            .ok_or(SimError::TimeOverflow)?;
+        for item in messages {
+            self.queue.push(
+                deliver_ms,
+                SimEvent::DeliverMessage {
+                    from,
+                    to: item.to,
+                    msg: item.msg,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn try_start_upload(&mut self, sender_id: PeerId) -> Result<(), SimError> {
         let s = sender_id as usize;
         if self.peers[s].upload_busy {
             return Ok(());
         }
         let now_ms = self.clock.now_ms();
-        if self.peers[s].link.up_free_at_ms > now_ms {
-            return Ok(());
-        }
-
-        let mut target: Option<(usize, usize)> = None;
-        for offset in 1..self.peers.len() {
-            let r = (s + offset) % self.peers.len();
-            if self.peers[r].completed_at_ms.is_some() {
-                continue;
-            }
-            for piece_idx in self.peers[r].bitfield.missing_from(&self.peers[s].bitfield) {
-                if !self.in_flight[r][piece_idx] {
-                    target = Some((r, piece_idx));
-                    break;
-                }
-            }
-            if target.is_some() {
-                break;
-            }
-        }
-
-        let Some((r, piece_idx)) = target else {
+        let Some((to, piece, data)) = self.peers[s].pop_next_valid_upload() else {
             return Ok(());
         };
-        let Some(data) = self.meta.piece_bytes(piece_idx).map(ToOwned::to_owned) else {
-            return Ok(());
-        };
-
+        let r = to as usize;
+        let data_len = data.len();
         let mut sender_link = self.peers[s].link;
         let mut receiver_link = self.peers[r].link;
         let sched = reserve_transfer(
             now_ms,
-            data.len(),
+            data_len,
             &mut sender_link,
             &mut receiver_link,
             &self.config,
@@ -624,15 +678,14 @@ impl Swarm {
         self.peers[s].link = sender_link;
         self.peers[r].link = receiver_link;
         self.peers[s].upload_busy = true;
-        self.in_flight[r][piece_idx] = true;
+        self.peers[s].record_tx_bytes(to, data_len as u64);
 
         self.queue.push(
             sched.deliver_ms,
-            SimEvent::PieceTransfer {
+            SimEvent::DeliverMessage {
                 from: sender_id,
-                to: r as PeerId,
-                piece_index: piece_idx as u32,
-                data,
+                to,
+                msg: Message::Piece { index: piece, data },
             },
         )?;
         self.queue
@@ -653,6 +706,11 @@ impl Swarm {
             .map(|&pid| self.peers[pid as usize].completed_at_ms.unwrap_or(0))
             .collect();
         let completion_ms = completion_ticks_ms.iter().copied().max().unwrap_or(0);
+        let pieces_verified = self.peers.iter().map(|p| p.pieces_verified).sum();
+        let pieces_rejected = self.peers.iter().map(|p| p.pieces_rejected).sum();
+        let cancels_sent = self.peers.iter().map(|p| p.cancels_sent).sum();
+        let unchoke_rounds = self.peers.iter().map(|p| p.unchoke_rounds).sum();
+        let opt_unchoke_rounds = self.peers.iter().map(|p| p.opt_unchoke_rounds).sum();
 
         let mut hasher = Hasher::new();
         hasher.update(&self.meta.root_hash);
@@ -677,8 +735,11 @@ impl Swarm {
             all_complete,
             completion_ms,
             events_processed: self.events_processed,
-            pieces_verified: self.pieces_verified,
-            pieces_rejected: self.pieces_rejected,
+            pieces_verified,
+            pieces_rejected,
+            cancels_sent,
+            unchoke_rounds,
+            opt_unchoke_rounds,
             completion_order: self.completion_order.clone(),
             completion_ticks_ms,
             torrent_root_hash: self.meta.root_hash,
