@@ -217,3 +217,159 @@ impl TorrentMeta {
             .is_some_and(|expected| sha256::digest(data) == *expected)
     }
 }
+
+/// Validated simulation configuration parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmConfig {
+    pub peer_count: usize,
+    pub piece_count: usize,
+    pub piece_len: usize,
+    pub up_kbps: u64,
+    pub down_kbps: u64,
+    pub rtt_ms: u64,
+    pub unchoke_slots: usize,
+    pub unchoke_interval_ms: u64,
+    pub opt_unchoke_interval_ms: u64,
+    pub max_pipeline_per_peer: usize,
+    pub max_sim_time_ms: u64,
+    pub seed: u64,
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            peer_count: 20,
+            piece_count: 64,
+            piece_len: 4096,
+            up_kbps: 64,
+            down_kbps: 256,
+            rtt_ms: 40,
+            unchoke_slots: 4,
+            unchoke_interval_ms: 10_000,
+            opt_unchoke_interval_ms: 30_000,
+            max_pipeline_per_peer: 2,
+            max_sim_time_ms: 3_600_000,
+            seed: 42,
+        }
+    }
+}
+
+impl SwarmConfig {
+    /// Validates all configuration bounds and arithmetic safety invariants.
+    pub fn validate(&self) -> Result<(), SimError> {
+        if self.peer_count < 2 || u32::try_from(self.peer_count).is_err() {
+            return Err(SimError::InvalidConfig(
+                "peer_count must be between 2 and u32::MAX",
+            ));
+        }
+        if self.piece_count == 0 || u32::try_from(self.piece_count).is_err() {
+            return Err(SimError::InvalidConfig(
+                "piece_count must be between 1 and u32::MAX",
+            ));
+        }
+        if self.piece_len == 0 || self.piece_len > 64 * 1024 * 1024 {
+            return Err(SimError::InvalidConfig(
+                "piece_len must be between 1 and 64 MiB",
+            ));
+        }
+        if self.up_kbps == 0 || self.up_kbps.checked_mul(1000).is_none() {
+            return Err(SimError::InvalidConfig("up_kbps must be >= 1 and fit bps"));
+        }
+        if self.down_kbps == 0 || self.down_kbps.checked_mul(1000).is_none() {
+            return Err(SimError::InvalidConfig(
+                "down_kbps must be >= 1 and fit bps",
+            ));
+        }
+        if self.unchoke_slots == 0 {
+            return Err(SimError::InvalidConfig("unchoke_slots must be >= 1"));
+        }
+        if self.unchoke_interval_ms == 0 {
+            return Err(SimError::InvalidConfig("unchoke_interval_ms must be >= 1"));
+        }
+        if self.opt_unchoke_interval_ms == 0 {
+            return Err(SimError::InvalidConfig(
+                "opt_unchoke_interval_ms must be >= 1",
+            ));
+        }
+        if self.max_pipeline_per_peer == 0 {
+            return Err(SimError::InvalidConfig(
+                "max_pipeline_per_peer must be >= 1",
+            ));
+        }
+        if self.max_sim_time_ms == 0 {
+            return Err(SimError::InvalidConfig("max_sim_time_ms must be >= 1"));
+        }
+        Ok(())
+    }
+}
+
+/// Per-peer upload/download link reservation timestamps guaranteeing bandwidth conservation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkState {
+    pub up_free_at_ms: u64,
+    pub down_free_at_ms: u64,
+}
+
+/// Scheduled transmission window and delivery timestamp for a payload transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferSchedule {
+    pub start_ms: u64,
+    pub tx_ms: u64,
+    pub finish_ms: u64,
+    pub deliver_ms: u64,
+}
+
+/// Computes serialization delay `(bytes * 8 * 1000) / min(sender_up_bps, receiver_down_bps)`.
+pub fn transfer_time_ms(
+    bytes: usize,
+    sender_up_kbps: u64,
+    receiver_down_kbps: u64,
+) -> Result<u64, SimError> {
+    let min_kbps = sender_up_kbps.min(receiver_down_kbps);
+    let rate_bps = min_kbps
+        .checked_mul(1000)
+        .filter(|&r| r > 0)
+        .ok_or(SimError::InvalidConfig("link bandwidth must be > 0"))?;
+    let bits_ms = (bytes as u128)
+        .checked_mul(8_000)
+        .ok_or(SimError::TimeOverflow)?;
+    let tx_ms = bits_ms / u128::from(rate_bps);
+    u64::try_from(tx_ms).map_err(|_| SimError::TimeOverflow)
+}
+
+/// Computes one-way transfer latency `transfer_time_ms(...) + rtt_ms / 2`.
+pub fn delivery_latency_ms(
+    bytes: usize,
+    sender_up_kbps: u64,
+    receiver_down_kbps: u64,
+    rtt_ms: u64,
+) -> Result<u64, SimError> {
+    let tx_ms = transfer_time_ms(bytes, sender_up_kbps, receiver_down_kbps)?;
+    tx_ms.checked_add(rtt_ms / 2).ok_or(SimError::TimeOverflow)
+}
+
+/// Reserves a disjoint `[start_ms, finish_ms)` slot on sender uplink and receiver downlink.
+pub fn reserve_transfer(
+    now_ms: u64,
+    bytes: usize,
+    sender: &mut LinkState,
+    receiver: &mut LinkState,
+    config: &SwarmConfig,
+) -> Result<TransferSchedule, SimError> {
+    let tx_ms = transfer_time_ms(bytes, config.up_kbps, config.down_kbps)?;
+    let start_ms = now_ms
+        .max(sender.up_free_at_ms)
+        .max(receiver.down_free_at_ms);
+    let finish_ms = start_ms.checked_add(tx_ms).ok_or(SimError::TimeOverflow)?;
+    let deliver_ms = finish_ms
+        .checked_add(config.rtt_ms / 2)
+        .ok_or(SimError::TimeOverflow)?;
+    sender.up_free_at_ms = finish_ms;
+    receiver.down_free_at_ms = finish_ms;
+    Ok(TransferSchedule {
+        start_ms,
+        tx_ms,
+        finish_ms,
+        deliver_ms,
+    })
+}
