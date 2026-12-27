@@ -59,7 +59,7 @@ pub struct Peer {
     pub peer_in_flight: BTreeMap<PeerId, BTreeSet<u32>>,
     pub rx_bytes_window: BTreeMap<PeerId, u64>,
     pub tx_bytes_window: BTreeMap<PeerId, u64>,
-    pub upload_queue: VecDeque<(PeerId, u32)>,
+    upload_queue: VecDeque<(PeerId, u32)>,
     upload_queued_set: BTreeSet<(PeerId, u32)>,
     pub link: LinkState,
     pub upload_busy: bool,
@@ -151,6 +151,18 @@ impl Peer {
     #[must_use]
     pub fn is_seeder(&self) -> bool {
         self.bitfield.is_complete()
+    }
+
+    /// Returns a read-only view of queued `(peer, piece)` upload requests.
+    #[must_use]
+    pub fn queued_uploads(&self) -> &VecDeque<(PeerId, u32)> {
+        &self.upload_queue
+    }
+
+    /// Returns the number of queued upload requests.
+    #[must_use]
+    pub fn upload_queue_len(&self) -> usize {
+        self.upload_queue.len()
     }
 
     fn purge_upload_queue_for(&mut self, peer: PeerId) {

@@ -106,10 +106,10 @@ fn choke_clears_in_flight_and_purges_queued_uploads() {
     let mut sender = Peer::new_seeder(0, 3, &meta, &[0, 1, 2]);
     let _ = sender.handle_interested(1, 1);
     assert!(sender.handle_request(1, 0));
-    assert_eq!(sender.upload_queue.len(), 1);
+    assert_eq!(sender.upload_queue_len(), 1);
 
     let _ = sender.handle_not_interested(1, 1);
-    assert!(sender.upload_queue.is_empty());
+    assert_eq!(sender.upload_queue_len(), 0);
 
     let mut receiver = Peer::new_leecher(1, 3, 4, &[0, 1]);
     let _ = receiver.handle_bitfield(0, sender.bitfield.clone());
