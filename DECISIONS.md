@@ -41,3 +41,10 @@
 - **Summary:** Represent node IDs as `[u8; 20]` with XOR distance metric, `160` LRU k-buckets indexed by `159 - leading_zeros(self XOR target)`, and iterative `FIND_NODE` querying `alpha = 3` closest unqueried peers per hop until the top `k` converge.
 - **Rationale:** Provides standard logarithmic-hop peer routing with deterministic tie-breaking and bounded memory per bucket.
 - **Alternatives considered:** Flat peer directory lookup (rejected as non-representative of decentralized DHT routing).
+
+## ADR-007: Zero-Dependency CLI Telemetry & Cross-Language Benchmark Harness
+- **Status:** Accepted
+- **Date:** 2026-12-27
+- **Summary:** Expose deterministic simulation parameters via `std::env::args()` in `src/main.rs` with hand-formatted JSON output (`--json`), and verify bit-identical replay against a pure-Python stdlib discrete-event baseline in `benchmarks/bench.py` using warmed subprocess wall-clock timing.
+- **Rationale:** Avoids external CLI/JSON crate dependencies while giving an independent, language-agnostic oracle that catches subtle PRNG, tie-breaking, choking, Endgame, and DHT divergence.
+- **Alternatives considered:** Adding `clap`/`serde_json` (rejected under zero-dependency constraint) or comparing only aggregate piece counts (rejected as insufficient to prove deterministic event-level equivalence).
