@@ -1,5 +1,7 @@
 //! Clean-room 160-bit XOR Kademlia DHT routing table and iterative `FIND_NODE` lookup.
 
+use std::collections::VecDeque;
+
 use crate::peer::derive_node_id;
 
 /// Byte length of a 160-bit Kademlia node identifier.
@@ -13,6 +15,9 @@ pub const DEFAULT_K: usize = 8;
 
 /// Default Kademlia iterative lookup concurrency parameter.
 pub const DEFAULT_ALPHA: usize = 3;
+
+/// Maximum allowed k-bucket size to keep routing tables bounded.
+pub const MAX_BUCKET_K: usize = 4096;
 
 /// 160-bit Kademlia node identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -80,4 +85,181 @@ pub fn leading_zeros(distance: &[u8; ID_BYTES]) -> u32 {
         }
     }
     ID_BITS as u32
+}
+
+/// Outcome of inserting a contact into a [`KBucket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketInsertResult {
+    /// Contact was added to a non-full bucket.
+    Inserted,
+    /// Existing contact was refreshed to the most-recently-seen tail.
+    Updated,
+    /// Bucket was full; least-recently-seen contact was evicted and replaced.
+    Evicted(NodeId),
+}
+
+/// Fixed-capacity Kademlia k-bucket maintaining contacts in LRU order (front = oldest, back = newest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KBucket {
+    capacity: usize,
+    entries: VecDeque<NodeId>,
+}
+
+impl KBucket {
+    /// Creates an empty k-bucket with capacity `1 <= k <= MAX_BUCKET_K`.
+    pub fn new(k: usize) -> Result<Self, &'static str> {
+        if k == 0 || k > MAX_BUCKET_K {
+            return Err("k-bucket capacity must be between 1 and MAX_BUCKET_K");
+        }
+        Ok(Self {
+            capacity: k,
+            entries: VecDeque::new(),
+        })
+    }
+
+    /// Maximum number of contacts retained in this bucket.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Current number of contacts stored.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no contacts are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns `true` if `id` is present in this bucket.
+    #[must_use]
+    pub fn contains(&self, id: &NodeId) -> bool {
+        self.entries.contains(id)
+    }
+
+    /// Read-only view of stored contacts ordered from least-recently to most-recently seen.
+    #[must_use]
+    pub fn entries(&self) -> &VecDeque<NodeId> {
+        &self.entries
+    }
+
+    /// Inserts or refreshes `id`, evicting the least-recently-seen head when full.
+    pub fn insert(&mut self, id: NodeId) -> BucketInsertResult {
+        if let Some(pos) = self.entries.iter().position(|existing| *existing == id) {
+            self.entries.remove(pos);
+            self.entries.push_back(id);
+            return BucketInsertResult::Updated;
+        }
+        if self.entries.len() < self.capacity {
+            self.entries.push_back(id);
+            return BucketInsertResult::Inserted;
+        }
+        let evicted = self
+            .entries
+            .pop_front()
+            .expect("capacity >= 1 guarantees non-empty full bucket");
+        self.entries.push_back(id);
+        BucketInsertResult::Evicted(evicted)
+    }
+
+    /// Removes `id` from this bucket, returning `true` if it was present.
+    pub fn remove(&mut self, id: &NodeId) -> bool {
+        if let Some(pos) = self.entries.iter().position(|existing| existing == id) {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 160-bucket Kademlia routing table rooted at `self_id`.
+#[derive(Debug, Clone)]
+pub struct RoutingTable {
+    self_id: NodeId,
+    k: usize,
+    buckets: Vec<KBucket>,
+}
+
+impl RoutingTable {
+    /// Creates an empty 160-bucket routing table for `self_id` with `1 <= k <= MAX_BUCKET_K`.
+    pub fn new(self_id: NodeId, k: usize) -> Result<Self, &'static str> {
+        if k == 0 || k > MAX_BUCKET_K {
+            return Err("routing table bucket size k must be between 1 and MAX_BUCKET_K");
+        }
+        let mut buckets = Vec::with_capacity(ID_BITS);
+        for _ in 0..ID_BITS {
+            buckets.push(KBucket::new(k)?);
+        }
+        Ok(Self {
+            self_id,
+            k,
+            buckets,
+        })
+    }
+
+    /// Returns the local node ID owning this routing table.
+    #[must_use]
+    pub fn self_id(&self) -> NodeId {
+        self.self_id
+    }
+
+    /// Returns the configured k-bucket capacity.
+    #[must_use]
+    pub fn k(&self) -> usize {
+        self.k
+    }
+
+    /// Returns total contact count across all 160 k-buckets.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buckets.iter().map(KBucket::len).sum()
+    }
+
+    /// Returns `true` if no contacts are stored in any bucket.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns a read-only reference to bucket `idx` (`0..160`).
+    #[must_use]
+    pub fn bucket(&self, idx: usize) -> Option<&KBucket> {
+        self.buckets.get(idx)
+    }
+
+    /// Inserts `id` into its XOR-distance k-bucket, ignoring `self_id`.
+    pub fn insert(&mut self, id: NodeId) -> Option<BucketInsertResult> {
+        let idx = self.self_id.bucket_index(&id)?;
+        Some(self.buckets[idx].insert(id))
+    }
+
+    /// Removes `id` from its k-bucket, returning `true` if removed.
+    pub fn remove(&mut self, id: &NodeId) -> bool {
+        let Some(idx) = self.self_id.bucket_index(id) else {
+            return false;
+        };
+        self.buckets[idx].remove(id)
+    }
+
+    /// Returns up to `count` contacts sorted by ascending XOR distance to `target`.
+    #[must_use]
+    pub fn closest_k(&self, target: &NodeId, count: usize) -> Vec<NodeId> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut scored: Vec<([u8; ID_BYTES], NodeId)> = self
+            .buckets
+            .iter()
+            .flat_map(|bucket| bucket.entries().iter().copied())
+            .map(|id| (target.xor_distance(&id), id))
+            .collect();
+        scored.sort_unstable();
+        scored.truncate(count);
+        scored.into_iter().map(|(_, id)| id).collect()
+    }
 }
