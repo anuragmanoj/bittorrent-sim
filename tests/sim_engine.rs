@@ -120,4 +120,31 @@ fn config_validation_rejects_invalid_bounds() {
         ..SwarmConfig::default()
     };
     assert!(bad_bw.validate().is_err());
+
+    assert!(TorrentMeta::generate(usize::MAX, 1, 42).is_err());
+    assert!(TorrentMeta::generate(1, usize::MAX, 42).is_err());
+}
+
+#[test]
+fn sub_millisecond_and_fractional_transfers_round_up_for_bandwidth_conservation() {
+    // 1 byte at 64 kbps = 8000 / 64000 = 0.125 ms -> rounds up to 1 ms.
+    assert_eq!(transfer_time_ms(1, 64, 256), Ok(1));
+    // 0 bytes consumes 0 ms.
+    assert_eq!(transfer_time_ms(0, 64, 256), Ok(0));
+    // 9 bytes at 64 kbps = 72000 / 64000 = 1.125 ms -> rounds up to 2 ms.
+    assert_eq!(transfer_time_ms(9, 64, 256), Ok(2));
+
+    let cfg = SwarmConfig {
+        up_kbps: 64,
+        down_kbps: 256,
+        rtt_ms: 40,
+        ..SwarmConfig::default()
+    };
+    let mut sender = LinkState::default();
+    let mut receiver = LinkState::default();
+    let t1 = reserve_transfer(0, 1, &mut sender, &mut receiver, &cfg).expect("t1");
+    let t2 = reserve_transfer(0, 1, &mut sender, &mut receiver, &cfg).expect("t2");
+    assert_eq!(t1.finish_ms, 1);
+    assert_eq!(t2.start_ms, 1);
+    assert_eq!(t2.finish_ms, 2);
 }

@@ -162,6 +162,12 @@ impl<T> EventQueue<T> {
     }
 }
 
+/// Maximum piece length allowed by [`TorrentMeta::generate`] and [`SwarmConfig`].
+pub const MAX_PIECE_LEN: usize = 64 * 1024 * 1024;
+
+/// Maximum total torrent byte size allowed in memory (`256 MiB`).
+pub const MAX_TORRENT_BYTES: usize = 256 * 1024 * 1024;
+
 /// Authoritative torrent metadata and SHA-256 piece hashes.
 #[derive(Debug, Clone)]
 pub struct TorrentMeta {
@@ -175,19 +181,40 @@ pub struct TorrentMeta {
 impl TorrentMeta {
     /// Generates deterministic torrent pieces and FIPS 180-4 SHA-256 hashes from `seed`.
     pub fn generate(piece_count: usize, piece_len: usize, seed: u64) -> Result<Self, SimError> {
-        if piece_count == 0 {
-            return Err(SimError::InvalidConfig("piece_count must be >= 1"));
+        if piece_count == 0 || u32::try_from(piece_count).is_err() {
+            return Err(SimError::InvalidConfig(
+                "piece_count must be between 1 and u32::MAX",
+            ));
         }
-        if piece_len == 0 {
-            return Err(SimError::InvalidConfig("piece_len must be >= 1"));
+        if piece_len == 0 || piece_len > MAX_PIECE_LEN {
+            return Err(SimError::InvalidConfig(
+                "piece_len must be between 1 and 64 MiB",
+            ));
         }
+        let total_bytes = piece_count
+            .checked_mul(piece_len)
+            .filter(|&n| n <= MAX_TORRENT_BYTES)
+            .ok_or(SimError::InvalidConfig(
+                "total torrent size exceeds 256 MiB limit",
+            ))?;
+        let _ = total_bytes;
+
         let mut rng = Xorshift64Star::new(seed ^ TORRENT_SEED_MASK);
-        let mut pieces = Vec::with_capacity(piece_count);
-        let mut piece_hashes = Vec::with_capacity(piece_count);
+        let mut pieces = Vec::new();
+        pieces
+            .try_reserve_exact(piece_count)
+            .map_err(|_| SimError::InvalidConfig("cannot allocate piece storage"))?;
+        let mut piece_hashes = Vec::new();
+        piece_hashes
+            .try_reserve_exact(piece_count)
+            .map_err(|_| SimError::InvalidConfig("cannot allocate piece hash table"))?;
         let mut root_hasher = Hasher::new();
 
         for _ in 0..piece_count {
-            let mut buf = vec![0u8; piece_len];
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(piece_len)
+                .map_err(|_| SimError::InvalidConfig("cannot allocate piece buffer"))?;
+            buf.resize(piece_len, 0u8);
             rng.fill_bytes(&mut buf);
             let hash = sha256::digest(&buf);
             root_hasher.update(&hash);
@@ -320,7 +347,10 @@ pub struct TransferSchedule {
     pub deliver_ms: u64,
 }
 
-/// Computes serialization delay `(bytes * 8 * 1000) / min(sender_up_bps, receiver_down_bps)`.
+/// Computes ceiling serialization delay `ceil((bytes * 8 * 1000) / min(sender_up_bps, receiver_down_bps))`.
+///
+/// Ceiling rounding guarantees non-empty transfers consume at least 1 ms so links never exceed
+/// their configured bandwidth caps via sub-millisecond transfers.
 pub fn transfer_time_ms(
     bytes: usize,
     sender_up_kbps: u64,
@@ -334,7 +364,7 @@ pub fn transfer_time_ms(
     let bits_ms = (bytes as u128)
         .checked_mul(8_000)
         .ok_or(SimError::TimeOverflow)?;
-    let tx_ms = bits_ms / u128::from(rate_bps);
+    let tx_ms = bits_ms.div_ceil(u128::from(rate_bps));
     u64::try_from(tx_ms).map_err(|_| SimError::TimeOverflow)
 }
 
