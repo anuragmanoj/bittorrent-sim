@@ -312,6 +312,9 @@ impl Peer {
 
     /// Cancels a previously queued upload request from `from`.
     pub fn handle_cancel(&mut self, from: PeerId, piece: u32) {
+        if !self.tracker.has_neighbor(from) {
+            return;
+        }
         self.cancels_received = self.cancels_received.saturating_add(1);
         if self.upload_queued_set.remove(&(from, piece)) {
             self.upload_queue.retain(|&entry| entry != (from, piece));
@@ -342,6 +345,10 @@ impl Peer {
         now_ms: u64,
     ) -> Vec<Outbound> {
         self.remove_in_flight(from, index);
+        if !self.tracker.has_neighbor(from) {
+            self.pieces_rejected = self.pieces_rejected.saturating_add(1);
+            return Vec::new();
+        }
         let idx = index as usize;
         if idx >= meta.piece_count || idx >= self.pieces.len() {
             self.pieces_rejected = self.pieces_rejected.saturating_add(1);

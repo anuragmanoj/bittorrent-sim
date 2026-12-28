@@ -163,6 +163,9 @@ impl<T> EventQueue<T> {
     }
 }
 
+/// Maximum peer count allowed in a single swarm simulation (`4096` peers).
+pub const MAX_PEER_COUNT: usize = 4096;
+
 /// Maximum piece count allowed in memory (`1_048_576` pieces).
 pub const MAX_PIECE_COUNT: usize = 1_048_576;
 
@@ -171,6 +174,23 @@ pub const MAX_PIECE_LEN: usize = 64 * 1024 * 1024;
 
 /// Maximum aggregate torrent memory (payload + hashes + headers) allowed (`256 MiB`).
 pub const MAX_TORRENT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum aggregate neighbor bitfield tracker memory allowed across a swarm (`256 MiB`).
+pub const MAX_SWARM_TRACKER_BYTES: usize = 256 * 1024 * 1024;
+
+fn validate_torrent_memory(piece_count: usize, piece_len: usize) -> Result<(), SimError> {
+    let per_piece_overhead = std::mem::size_of::<[u8; 32]>() + std::mem::size_of::<Vec<u8>>();
+    let per_piece_total = piece_len
+        .checked_add(per_piece_overhead)
+        .ok_or(SimError::InvalidConfig("piece memory calculation overflow"))?;
+    piece_count
+        .checked_mul(per_piece_total)
+        .filter(|&n| n <= MAX_TORRENT_BYTES)
+        .ok_or(SimError::InvalidConfig(
+            "aggregate torrent memory exceeds 256 MiB limit",
+        ))?;
+    Ok(())
+}
 
 /// Authoritative torrent metadata and SHA-256 piece hashes.
 #[derive(Debug, Clone)]
@@ -196,16 +216,7 @@ impl TorrentMeta {
                 "piece_len must be between 1 and 64 MiB",
             ));
         }
-        let per_piece_overhead = std::mem::size_of::<[u8; 32]>() + std::mem::size_of::<Vec<u8>>();
-        let per_piece_total = piece_len
-            .checked_add(per_piece_overhead)
-            .ok_or(SimError::InvalidConfig("piece memory calculation overflow"))?;
-        piece_count
-            .checked_mul(per_piece_total)
-            .filter(|&n| n <= MAX_TORRENT_BYTES)
-            .ok_or(SimError::InvalidConfig(
-                "aggregate torrent memory exceeds 256 MiB limit",
-            ))?;
+        validate_torrent_memory(piece_count, piece_len)?;
 
         let mut rng = Xorshift64Star::new(seed ^ TORRENT_SEED_MASK);
         let mut pieces = Vec::new();
@@ -293,9 +304,12 @@ impl Default for SwarmConfig {
 impl SwarmConfig {
     /// Validates all configuration bounds and arithmetic safety invariants.
     pub fn validate(&self) -> Result<(), SimError> {
-        if self.peer_count < 2 || u32::try_from(self.peer_count).is_err() {
+        if self.peer_count < 2
+            || self.peer_count > MAX_PEER_COUNT
+            || u32::try_from(self.peer_count).is_err()
+        {
             return Err(SimError::InvalidConfig(
-                "peer_count must be between 2 and u32::MAX",
+                "peer_count must be between 2 and MAX_PEER_COUNT",
             ));
         }
         if self.piece_count == 0
@@ -311,6 +325,31 @@ impl SwarmConfig {
                 "piece_len must be between 1 and 64 MiB",
             ));
         }
+        validate_torrent_memory(self.piece_count, self.piece_len)?;
+        let bitfield_words_bytes = self
+            .piece_count
+            .div_ceil(64)
+            .checked_mul(std::mem::size_of::<u64>())
+            .ok_or(SimError::InvalidConfig(
+                "tracker memory calculation overflow",
+            ))?;
+        let per_neighbor_bytes = bitfield_words_bytes
+            .checked_add(std::mem::size_of::<crate::piece::Bitfield>())
+            .ok_or(SimError::InvalidConfig(
+                "tracker memory calculation overflow",
+            ))?;
+        let neighbor_pairs =
+            self.peer_count
+                .checked_mul(self.peer_count - 1)
+                .ok_or(SimError::InvalidConfig(
+                    "tracker memory calculation overflow",
+                ))?;
+        neighbor_pairs
+            .checked_mul(per_neighbor_bytes)
+            .filter(|&n| n <= MAX_SWARM_TRACKER_BYTES)
+            .ok_or(SimError::InvalidConfig(
+                "aggregate swarm tracker memory exceeds 256 MiB limit",
+            ))?;
         if self.up_kbps == 0 {
             return Err(SimError::InvalidConfig("up_kbps must be >= 1"));
         }
@@ -477,8 +516,16 @@ impl Swarm {
     pub fn new(config: SwarmConfig) -> Result<Self, SimError> {
         config.validate()?;
         let meta = TorrentMeta::generate(config.piece_count, config.piece_len, config.seed)?;
-        let all_ids: Vec<PeerId> = (0..config.peer_count as PeerId).collect();
-        let mut peers = Vec::with_capacity(config.peer_count);
+        let mut all_ids = Vec::new();
+        all_ids
+            .try_reserve_exact(config.peer_count)
+            .map_err(|_| SimError::InvalidConfig("cannot allocate peer ID table"))?;
+        all_ids.extend(0..config.peer_count as PeerId);
+
+        let mut peers = Vec::new();
+        peers
+            .try_reserve_exact(config.peer_count)
+            .map_err(|_| SimError::InvalidConfig("cannot allocate peer table"))?;
 
         peers.push(Peer::new_seeder(0, config.seed, &meta, &all_ids));
         for id in 1..config.peer_count as PeerId {
@@ -545,7 +592,7 @@ impl Swarm {
                 });
             }
             self.clock.advance_to(ev.time_ms)?;
-            self.events_processed += 1;
+            self.events_processed = self.events_processed.saturating_add(1);
 
             match ev.payload {
                 SimEvent::Bootstrap => {
