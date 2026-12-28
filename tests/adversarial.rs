@@ -49,6 +49,14 @@ fn bitfield_boundaries_and_dirty_trailing_bits_are_strictly_masked() {
     assert!(Bitfield::from_words(vec![0u64], usize::MAX - 1).is_err());
     assert!(Bitfield::try_new(MAX_BITFIELD_PIECES + 1).is_err());
     assert!(Bitfield::try_full(usize::MAX).is_err());
+
+    // Exact MAX_BITFIELD_PIECES succeeds while MAX_BITFIELD_PIECES + 1 is rejected even with matching word count.
+    let max_words = MAX_BITFIELD_PIECES.div_ceil(64);
+    let max_bf = Bitfield::from_words(vec![0u64; max_words], MAX_BITFIELD_PIECES)
+        .expect("from_words at MAX_BITFIELD_PIECES");
+    assert_eq!(max_bf.len(), MAX_BITFIELD_PIECES);
+    let over_words = (MAX_BITFIELD_PIECES + 1).div_ceil(64);
+    assert!(Bitfield::from_words(vec![0u64; over_words], MAX_BITFIELD_PIECES + 1).is_err());
 }
 
 #[test]
@@ -232,9 +240,16 @@ fn prng_and_dht_node_id_cover_all_boundary_cases() {
 fn peer_ignores_spoofed_pieces_and_cancels_from_non_neighbors() {
     let meta = TorrentMeta::generate(4, 128, 55).expect("meta");
     let mut peer = Peer::new_leecher(1, 55, 4, &[0, 1, 2]);
+    let _ = peer.handle_bitfield(0, Bitfield::full(4));
+    peer.handle_unchoke(0);
+    let mut rng = Xorshift64Star::new(55);
+    let reqs = peer.fill_requests(2, &mut rng);
+    assert_eq!(reqs.len(), 2);
+    let in_flight_before = peer.in_flight.clone();
+    let peer_in_flight_before = peer.peer_in_flight.clone();
     let valid_piece = meta.piece_bytes(0).expect("piece 0").to_vec();
 
-    // Unknown peer 99 and self (1) must be rejected even with a valid SHA-256 payload.
+    // Unknown peer 99 and self (1) must be rejected without mutating bitfield or in-flight state.
     assert!(peer
         .handle_piece(99, 0, valid_piece.clone(), &meta, 100)
         .is_empty());
@@ -243,6 +258,8 @@ fn peer_ignores_spoofed_pieces_and_cancels_from_non_neighbors() {
     assert_eq!(peer.pieces_verified, 0);
     assert_eq!(peer.pieces_rejected, 2);
     assert!(peer.rx_bytes_window.is_empty());
+    assert_eq!(peer.in_flight, in_flight_before);
+    assert_eq!(peer.peer_in_flight, peer_in_flight_before);
 
     peer.handle_cancel(99, 0);
     peer.handle_cancel(1, 0);

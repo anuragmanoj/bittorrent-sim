@@ -76,8 +76,11 @@ impl Bitfield {
         })
     }
 
-    /// Constructs a bitfield from packed words, validating word count and masking trailing bits.
+    /// Constructs a bitfield from packed words, validating bounds, word count, and masking trailing bits.
     pub fn from_words(mut words: Vec<u64>, len: usize) -> Result<Self, &'static str> {
+        if len > MAX_BITFIELD_PIECES {
+            return Err("bitfield piece_count exceeds MAX_BITFIELD_PIECES");
+        }
         if words.len() != len.div_ceil(64) {
             return Err("bitfield word count does not match piece length");
         }
