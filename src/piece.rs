@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::prng::Xorshift64Star;
 
+/// Maximum piece count allowed by fallible [`Bitfield::try_new`] and [`Bitfield::try_full`] (`16,777,216` bits / 2 MiB).
+pub const MAX_BITFIELD_PIECES: usize = 16_777_216;
+
 /// Compact bitset storing piece ownership in 64-bit words.
 ///
 /// Unused trailing bits in the final word are strictly masked to `0`.
@@ -36,8 +39,48 @@ impl Bitfield {
         }
     }
 
-    /// Constructs a bitfield from packed words, validating word count and masking trailing bits.
+    /// Fallibly creates an empty bitfield for `piece_count <= MAX_BITFIELD_PIECES`.
+    pub fn try_new(piece_count: usize) -> Result<Self, &'static str> {
+        if piece_count > MAX_BITFIELD_PIECES {
+            return Err("bitfield piece_count exceeds MAX_BITFIELD_PIECES");
+        }
+        let word_count = piece_count.div_ceil(64);
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(word_count)
+            .map_err(|_| "cannot allocate bitfield words")?;
+        words.resize(word_count, 0u64);
+        Ok(Self {
+            words,
+            len: piece_count,
+        })
+    }
+
+    /// Fallibly creates a completed bitfield for `piece_count <= MAX_BITFIELD_PIECES`.
+    pub fn try_full(piece_count: usize) -> Result<Self, &'static str> {
+        if piece_count > MAX_BITFIELD_PIECES {
+            return Err("bitfield piece_count exceeds MAX_BITFIELD_PIECES");
+        }
+        let word_count = piece_count.div_ceil(64);
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(word_count)
+            .map_err(|_| "cannot allocate bitfield words")?;
+        words.resize(word_count, u64::MAX);
+        if let Some(last) = words.last_mut() {
+            *last &= last_word_mask(piece_count);
+        }
+        Ok(Self {
+            words,
+            len: piece_count,
+        })
+    }
+
+    /// Constructs a bitfield from packed words, validating bounds, word count, and masking trailing bits.
     pub fn from_words(mut words: Vec<u64>, len: usize) -> Result<Self, &'static str> {
+        if len > MAX_BITFIELD_PIECES {
+            return Err("bitfield piece_count exceeds MAX_BITFIELD_PIECES");
+        }
         if words.len() != len.div_ceil(64) {
             return Err("bitfield word count does not match piece length");
         }
@@ -331,7 +374,8 @@ impl PieceTracker {
         let in_flight_missing = in_flight
             .iter()
             .filter(|(&piece, peers)| {
-                !peers.is_empty() && (piece as usize) < local.len() && !local.get(piece as usize)
+                !peers.is_empty()
+                    && usize::try_from(piece).is_ok_and(|idx| idx < local.len() && !local.get(idx))
             })
             .count();
         remaining <= in_flight_missing

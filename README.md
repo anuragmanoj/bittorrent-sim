@@ -53,6 +53,6 @@ See `benchmarks/results/latest.json` and `benchmarks/results/latest.md`:
 - **Pure-Python in-process baseline:** `174.72 ms` median (`174.62 ms` mean)
 - **Measured speedup:** `8.27x` vs Python subprocess (`6.38x` vs in-process Python)
 
-## Architecture
+## Architecture & Security
 
-See `DECISIONS.md` for architecture decision records and `contracts/CONTRACT.json` for the frozen verification contract.
+See `DECISIONS.md` for architecture decision records, `SECURITY.md` for hardening invariants and vulnerability reporting, and `contracts/CONTRACT.json` for the frozen verification contract.
