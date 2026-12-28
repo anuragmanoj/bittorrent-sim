@@ -48,3 +48,10 @@
 - **Summary:** Expose deterministic simulation parameters via `std::env::args()` in `src/main.rs` with hand-formatted JSON output (`--json`), and verify bit-identical replay against a pure-Python stdlib discrete-event baseline in `benchmarks/bench.py` using warmed subprocess wall-clock timing.
 - **Rationale:** Avoids external CLI/JSON crate dependencies while giving an independent, language-agnostic oracle that catches subtle PRNG, tie-breaking, choking, Endgame, and DHT divergence.
 - **Alternatives considered:** Adding `clap`/`serde_json` (rejected under zero-dependency constraint) or comparing only aggregate piece counts (rejected as insufficient to prove deterministic event-level equivalence).
+
+## ADR-008: v0.2 Adversarial Memory Bounds & Sender Verification
+- **Status:** Accepted
+- **Date:** 2026-12-28
+- **Summary:** Bound `SwarmConfig` peer count (`MAX_PEER_COUNT = 4096`), aggregate torrent storage (`256 MiB`), and quadratic neighbor bitfield tracker memory (`256 MiB`) during preflight validation; provide fallible `Bitfield::try_new`/`try_full` constructors; enforce neighbor membership on `Peer::handle_piece` and `Peer::handle_cancel`; and cover hostile/boundary inputs in `tests/adversarial.rs` and `SECURITY.md`.
+- **Rationale:** Prevents quadratic OOM aborts from hostile CLI/config parameters and blocks spoofed piece/cancel accounting from non-neighbor peer IDs while preserving full deterministic replay and existing public APIs.
+- **Alternatives considered:** Relying on allocator aborts on extreme CLI flags (rejected because CLI tools should fail fast with clean error messages and non-zero exit codes).
